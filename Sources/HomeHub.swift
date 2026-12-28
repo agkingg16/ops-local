@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 
 // A fixed vocabulary keeps local questions deterministic. A drill-down still
 // requires Return or a click. No question is passed to an AI tool.
@@ -112,9 +113,22 @@ private enum HomeQuestion: String, CaseIterable {
     readings = hidden.contains("Limits now") ? [] : QuotaDashboard.homeReadings(at: Date())
   }
 
+  // A visible inactive window may miss timer refreshes. Rebuild all period
+  // bounds together when the local date or clock changes, including on wake.
+  private static func calendarChanges(_ center: NotificationCenter, workspace: NotificationCenter)
+    -> AnyPublisher<Notification, Never> {
+    Publishers.MergeMany([
+      center.publisher(for: .NSCalendarDayChanged),
+      center.publisher(for: .NSSystemClockDidChange),
+      center.publisher(for: .NSSystemTimeZoneDidChange),
+      workspace.publisher(for: NSWorkspace.didWakeNotification)
+    ]).eraseToAnyPublisher()
+  }
+
   private func refresh() {
     now = Date()
     activityEnd = now
+    readSessions()
     readLimits()
     git = nil
     meanCPU = nil
@@ -171,11 +185,12 @@ private enum HomeQuestion: String, CaseIterable {
         line += value.sessions == 1 ? "1 identified session" : "\(value.sessions.formatted()) identified sessions"
       } else { line += value.sessions == 1 ? "1 session" : "\(value.sessions.formatted()) sessions" }
       if value.incomplete < value.events { line += " · \(value.tokens.formatted()) tokens" }
-      if let price = value.estimate {
-        line += " · " + price.formatted(.currency(code: "USD")) + " est. (\(value.priced)/\(value.events))"
+      if let price = value.estimate, price.isFinite, price >= 0, (1...value.events).contains(value.priced) {
+        let amount = price > 0 && price < 0.01 ? "<$0.01" : price.formatted(.currency(code: "USD"))
+        line += " · " + amount + " est. (\(value.priced)/\(value.events) priced)"
       }
     }
-    if value.partial || value.incomplete > 0 { line += " · Partial" }
+    if value.partial || value.incomplete > 0 || value.unidentifiedEvents > 0 { line += " · Partial" }
     return line
   }
 
@@ -454,11 +469,13 @@ private enum HomeQuestion: String, CaseIterable {
     .onReceive(NotificationCenter.default.publisher(for: Notification.Name("opsLocalActivityChanged"))) { _ in
       activityEnd = Date()
     }
-    .onAppear { readLimits() }
+    .onAppear { readSessions(); readLimits() }
+    .onReceive(Self.calendarChanges(.default, workspace: NSWorkspace.shared.notificationCenter)
+      .receive(on: RunLoop.main)) { _ in refresh() }
     .onReceive(NotificationCenter.default.publisher(for: QuotaDashboard.readingsChanged)) { _ in
       readLimits()
     }
-    .task(id: revision) { readSessions(); await load() }
+    .task(id: revision) { await load() }
     .onChange(of: query) { _, next in
       if let selection = Self.period(for: next) { week = selection }
     }
@@ -474,6 +491,14 @@ private enum HomeQuestion: String, CaseIterable {
   }
   #if OPS_TEST
   static func test() {
+    let changes = NotificationCenter(), wake = NotificationCenter()
+    var received: [Notification.Name] = []
+    let subscription = calendarChanges(changes, workspace: wake).sink { received.append($0.name) }
+    let names: [Notification.Name] = [.NSCalendarDayChanged, .NSSystemClockDidChange, .NSSystemTimeZoneDidChange]
+    for name in names { changes.post(name: name, object: nil) }
+    wake.post(name: NSWorkspace.didWakeNotification, object: nil)
+    subscription.cancel()
+    precondition(received == names + [NSWorkspace.didWakeNotification])
     var cal = Calendar(identifier: .gregorian)
     cal.timeZone = TimeZone(identifier: "America/Los_Angeles")!
     let sunday = cal.date(from: DateComponents(year: 2026, month: 3, day: 8, hour: 14))!
@@ -488,7 +513,14 @@ private enum HomeQuestion: String, CaseIterable {
     var missing = UsageMetadataSummary(provider: "Test", events: 2, unidentifiedEvents: 1, updated: gap)
     precondition(usage(missing).contains("Session count unavailable"))
     missing.sessions = 1
-    precondition(usage(missing).contains("1 identified session"))
+    precondition(usage(missing).contains("1 identified session") && usage(missing).contains("Partial"))
+    missing.priced = 1
+    missing.estimate = 0.00001
+    precondition(usage(missing).contains("<$0.01 est. (1/2 priced)"))
+    missing.estimate = 0
+    precondition(!usage(missing).contains("<$0.01") && usage(missing).contains("est."))
+    missing.estimate = .infinity
+    precondition(!usage(missing).contains("est."))
     for status in ["Scan stale", "Scanning", "Unreadable records"] {
       missing.status = status
       precondition(usage(missing) == "Test · " + status)

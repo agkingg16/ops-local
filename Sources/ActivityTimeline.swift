@@ -6,6 +6,7 @@ import SwiftUI
 private struct TimelineInterval: Identifiable, Sendable {
   let start: Int
   let end: Int
+  var activityEnd: Int?
   var id: Int { start }
   var slots: Int { (end - 1) / 60 - start / 60 + 1 }
   var samples = 0
@@ -25,7 +26,7 @@ private struct TimelineInterval: Identifiable, Sendable {
     runs: (Date, Date) -> (passed: Int, failed: Int, unknown: Int)?
   ) {
     let from = Date(timeIntervalSince1970: Double(start))
-    let to = Date(timeIntervalSince1970: Double(end))
+    let to = Date(timeIntervalSince1970: Double(activityEnd ?? end))
     appTime = apps(from, to)
     workflows = runs(from, to)
   }
@@ -171,6 +172,9 @@ private struct TimelineRow: View {
         }
         Text(item.commits.map { "Git · \($0) " + ($0 == 1 ? "commit" : "commits") } ?? gitStatus)
         Text("Weekly quota peaks · " + peaks)
+        if let end = item.activityEnd, end > item.end {
+          Text("App and workflow activity through \(Date(timeIntervalSince1970: Double(end - 1)).formatted(date: .abbreviated, time: .standard))")
+        }
         Text("App activity · " + (item.appLabel ?? "Off or no saved time"))
         Text("Workflow results · " + (item.workflowLabel ?? "No confirmed runs or source unavailable"))
       }
@@ -294,6 +298,16 @@ private struct TimelineSnapshot {
     for i in rows.indices { rows[i].quotas.removeAll() }
   }
 
+  // Keep an open bucket current without re-reading Git or hardware on every
+  // workflow notification. A new bucket requires a fresh hardware snapshot.
+  mutating func advanceActivity(ending: Date, days: Int, now: Date, calendar: Calendar) -> Bool {
+    let current = TimelineInterval.periods(ending: ending, days: days, now: now, calendar: calendar)
+    guard let last = current.last, let old = rows.last, (old.activityEnd ?? old.end) <= last.end,
+          rows.map(\.start) == current.map(\.start) else { return false }
+    rows[rows.count - 1].activityEnd = last.end
+    return true
+  }
+
   @MainActor mutating func updateActivity() {
     for i in rows.indices {
       rows[i].updateActivity(apps: AppActivity.summary, runs: WorkflowResults.summary)
@@ -372,6 +386,12 @@ private struct TimelineViewContent: View {
     for i in rows.indices { rows[i].merge(git: nil, peaks: quota) }
     var report = TimelineSnapshot(rows: rows, hardwareFailed: measurements == nil,
                                   gitStatus: "Checking local Git activity…", quotaUnavailable: quota == nil, at: at)
+    // A workflow result may arrive while hardware loads, before there is
+    // a snapshot to receive the notification.
+    guard report.advanceActivity(ending: date, days: days, now: Date(), calendar: .current) else {
+      refresh()
+      return
+    }
     report.updateActivity()
     report.invalidateSessions(expanded: sessionsExpanded)
     snapshot = report
@@ -526,8 +546,13 @@ private struct TimelineViewContent: View {
     .onReceive(NotificationCenter.default.publisher(for: Notification.Name("opsLocalHardwareImported"))
       .receive(on: RunLoop.main)) { _ in refresh() }
     .onReceive(NotificationCenter.default.publisher(for: Notification.Name("opsLocalActivityChanged"))) { _ in
-      // Activity saves are frequent. Replace only these aggregates, without rereading Git.
-      snapshot?.updateActivity()
+      guard var current = snapshot else { return }
+      guard current.advanceActivity(ending: date, days: days, now: Date(), calendar: .current) else {
+        refresh()
+        return
+      }
+      current.updateActivity()
+      snapshot = current
     }
     .task(id: refreshID) {
       do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
@@ -679,6 +704,27 @@ enum ActivityTimeline {
     var rolling = TimelineSnapshot(rows: partial, hardwareFailed: false, gitStatus: "Git",
                                    quotaUnavailable: true, at: Date(timeIntervalSince1970: Double(start + 3600)))
     let later = Date(timeIntervalSince1970: Double(start + 4000))
+    let finish = later.addingTimeInterval(-5)
+    func results(_ from: Date, _ to: Date) -> (passed: Int, failed: Int, unknown: Int)? {
+      from <= finish && finish < to ? (0, 1, 0) : nil
+    }
+    rolling.rows[1].updateActivity(apps: { _, _ in nil }, runs: results)
+    precondition(rolling.rows[1].workflows == nil)
+    precondition(rolling.advanceActivity(ending: later, days: 1, now: later, calendar: calendar))
+    rolling.rows[1].updateActivity(apps: { _, _ in nil }, runs: results)
+    precondition(rolling.rows[1].workflows?.failed == 1 && rolling.rows[1].slots == 1)
+    precondition(rolling.rows[1].activityEnd == start + 4001)
+    precondition(!rolling.advanceActivity(ending: later, days: 1, now: later.addingTimeInterval(3600), calendar: calendar))
+    var currentWeek = TimelineSnapshot(rows: TimelineInterval.periods(ending: later, days: 7, now: finish.addingTimeInterval(-1), calendar: calendar),
+                                      hardwareFailed: false, gitStatus: "Git", quotaUnavailable: true, at: finish)
+    precondition(currentWeek.advanceActivity(ending: later, days: 7, now: later, calendar: calendar))
+    currentWeek.rows[6].updateActivity(apps: { _, _ in nil }, runs: results)
+    precondition(currentWeek.rows[6].workflows?.failed == 1)
+    precondition(!currentWeek.advanceActivity(ending: later, days: 7, now: finish, calendar: calendar))
+    var historical = TimelineSnapshot(rows: fall, hardwareFailed: false, gitStatus: "Git",
+                                      quotaUnavailable: true, at: now)
+    precondition(historical.advanceActivity(ending: later, days: 1, now: now, calendar: calendar))
+    precondition(historical.rows.last?.activityEnd == Int(now.timeIntervalSince1970))
     rolling.invalidateSessions(expanded: true)
     let obsolete = rolling.sessionRequest!
     rolling.invalidateSessions(expanded: true)
@@ -740,7 +786,7 @@ enum ActivityTimeline {
     host.sizingOptions = []
     host.frame = NSRect(x: 0, y: 0, width: 728, height: 104)
     host.layoutSubtreeIfNeeded()
-    print("Timeline passed 23/25-hour days, midnight gaps, half-hour transitions, sparse hardware, Git and quota boundaries, session refresh coalescing, price coverage, optional activity and revocation, measured zero and missing readings.")
+    print("Timeline passed 23/25-hour days, midnight gaps, half-hour transitions, sparse hardware, Git and quota boundaries, open workflow ranges, session refresh coalescing, price coverage, optional activity and revocation, measured zero and missing readings.")
   }
   #endif
 }

@@ -4,7 +4,7 @@ Watch CPU, memory, storage, graphics, network and battery from your Mac’s menu
 
 **[Download Ops Local for Mac](https://github.com/agkingg16/ops-local/releases/download/v0.8.0/Ops-Local-0.8.0-arm64.zip)** · Apple silicon · macOS 14 or newer · [MIT](LICENSE)
 
-**0.10.2 local preview** · The download above is 0.8.0. [Build this checkout](#build-on-your-mac)
+**0.10.3 local preview** · The download above is 0.8.0. [Build this checkout](#build-on-your-mac)
 to try Home, customizable quota gauges, opt-in background checks, app
 activity, workflow results and Timeline. This preview adds
 [Gemini CLI sessions](#read-gemini-cli-sessions),
@@ -51,7 +51,7 @@ to optional AI tools separately before connecting them in Ops Local.
 To keep a ZIP for the Mac where you built it, run `./scripts/package.sh` and
 open `dist`. The source tests are available separately as `./scripts/test.sh`.
 
-## What to try in the 0.10.2 local preview
+## What to try in the 0.10.3 local preview
 
 The following sections describe this checkout. Some controls will be missing
 if you installed the [0.8.0 download](#install-the-mac-app). Build the preview
@@ -112,11 +112,26 @@ These settings are independent. A slower cadence can leave gaps. Sleeping
 or quitting the Mac can also leave gaps. To start the default profile at
 login, choose **Open at Login** in the meter’s right-click menu.
 
-For automatic Codex and Antigravity checks, a tool update or an older
-approval can trigger **Approval required**. Review the installation under
-**Automatic checks… → Choose tools…**. Once you trust the selected tool,
-switch its checks off and back on to approve it and start a check.
-Changing the interval alone leaves the original approval in place.
+**Upgrading from 0.10.2 or earlier?** Review automatic Codex and
+Antigravity checks in each profile where you enabled them. Older approvals
+lack the launch mode or file identity. A switch can stay on while checks
+are paused.
+
+1. Right-click a meter and choose **Automatic checks…**. In **Automatic
+   limit checks**, look under Codex or Antigravity for **Approval required**.
+2. Use **Choose tools…** to review the installation. For a Node launcher,
+   check the Node runtime too. Leave checks off if either is unfamiliar.
+3. Once you trust the installation, switch checks off and back on to
+   approve it and run a check. Changing the interval alone keeps the old
+   approval.
+
+Ops Local compares the original and resolved paths, selection and launch
+modes, and executable identity (device and inode) before each automatic
+check and before accepting the result. For scripts using
+`#!/usr/bin/env node`, this includes the Node runtime path and identity.
+Replacing either executable at the same path can require approval again.
+These checks cannot verify the publisher or detect every in-place edit.
+Manual checks and **Ask AI** have separate controls.
 
 If you see a warning after turning a source off, the previous setting can
 return on relaunch. Check free space and write access to the profile, then
@@ -128,9 +143,11 @@ If you choose **Quit anyway**, earlier settings may resume on launch.
 ### Inspect session totals and estimated costs
 
 In **Session activity**, select a provider and click **Choose folder…**.
-Press **⇧⌘G** in the picker to enter the suggested path, or choose a trusted
-local session folder of your own. Turn on **Collect while open** for each
-provider separately. Use **Read now** for an extra scan.
+The picker opens at the suggested folder when it exists and passes the
+safety checks. If it opens elsewhere, press **⇧⌘G** to enter the path or
+choose a trusted local folder you own. Confirm the folder, then turn on
+**Collect while open** for each provider separately. Use **Read now** for
+an extra scan.
 
 | Provider | Suggested folder | What counts |
 | --- | --- | --- |
@@ -166,8 +183,9 @@ before enabling this reader.
 
 ### Read Gemini CLI sessions
 
-Right-click a meter, open **Gemini CLI sessions…** and click **Choose
-folder…**. Press **⇧⌘G**, enter `~/.gemini/tmp`, then select that folder.
+Click **Gemini CLI…** in **Session activity** or right-click a meter and
+choose **Gemini CLI sessions…**. Click **Choose folder…** and confirm
+`~/.gemini/tmp`. If the picker opens elsewhere, use **⇧⌘G** to enter the path.
 Turn on **Collect while open**. This reader runs independently of Antigravity
 and requires no provider sign-in. Choose **Read now** for an extra scan.
 
@@ -618,7 +636,7 @@ without a Git checkout or a build. Obtain the verifier and the archive's
 SHA-256 sidecar through a trusted channel.
 
 ```sh
-python3 -B scripts/verify-preview.py Ops-Local-0.10.2-arm64-local.zip Ops-Local-0.10.2-arm64-local.zip.sha256
+python3 -B scripts/verify-preview.py Ops-Local-0.10.3-arm64-local.zip Ops-Local-0.10.3-arm64-local.zip.sha256
 ```
 
 It checks the archive entries and signatures before running the packaged
@@ -684,3 +702,22 @@ For public binary distribution, use a Developer ID Application identity that you
 
 Ops Local is released under the [MIT License](LICENSE). See the
 [third-party notices](NOTICE.md) and [contribution guide](CONTRIBUTING.md).
+
+## Maintainer release checks
+
+Keep local previews separate from the public download. Run the clean rehearsal
+from the committed source ZIP and verify the release version before signing.
+A Developer ID build needs matching signatures on the app and its sensor helper.
+Check that candidate with `scripts/audit.sh --signed '/path/to/Ops Local.app'`.
+Apple notarization and stapling are separate, authorized release steps.
+
+After notarization, validate the staple and assess the app with Gatekeeper.
+Use the following command only with that already stapled app.
+
+```sh
+scripts/finalize-release.sh '/path/to/Ops Local.app'
+```
+
+It checks the app, creates the updater-compatible ZIP and SHA-256 sidecar
+in `dist/`, and verifies the extracted copy. This step does not upload files.
+Review both the signed binary and source checksums before publishing.

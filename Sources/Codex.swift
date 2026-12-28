@@ -190,15 +190,62 @@ enum CodexConnector {
   }
 }
 
+struct ApprovedTool: Codable, Equatable, Sendable {
+  let command: String
+  let canonical: String
+  let explicitSelection: Bool
+  // Legacy schedules lack this field. Require a fresh approval instead of
+  // assigning the old path to whatever executable now occupies it.
+  var identity: Identity?
+  var launch: Launch?
+  enum Launch: Codable, Equatable, Sendable {
+    case direct
+    case node(path: String, canonical: String, identity: Identity)
+  }
+  var runtime: URL? {
+    guard case let .node(path, _, _)? = launch else { return nil }
+    return URL(fileURLWithPath: path)
+  }
+
+  struct Identity: Codable, Equatable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+  }
+
+  static func resolve(_ file: URL, explicitSelection: Bool) -> Self? {
+    let canonical = file.resolvingSymlinksInPath().path
+    var info = stat()
+    guard lstat(canonical, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+          FileManager.default.isExecutableFile(atPath: canonical) else { return nil }
+    let launch: Launch
+    do {
+      if let node = try QuotaProcess.automaticNode(file, explicitSelection: explicitSelection) {
+        let path = node.resolvingSymlinksInPath().path
+        var runtime = stat()
+        guard lstat(path, &runtime) == 0, runtime.st_mode & S_IFMT == S_IFREG,
+              FileManager.default.isExecutableFile(atPath: path) else { return nil }
+        launch = .node(path: node.path, canonical: path,
+                       identity: Identity(device: runtime.st_dev, inode: runtime.st_ino))
+      } else {
+        launch = .direct
+      }
+    } catch { return nil }
+    return Self(command: file.path, canonical: canonical, explicitSelection: explicitSelection,
+                identity: Identity(device: info.st_dev, inode: info.st_ino), launch: launch)
+  }
+
+  var file: URL { URL(fileURLWithPath: command) }
+}
+
 // Each check has its own permit. Keep the last cancellation check and
 // posix_spawn ordered with respect to opt-out. Never hold the lock while
 // resolving a path, waiting on a helper or contacting a provider.
 final class QuotaReadPermit: @unchecked Sendable {
   private let lock = NSLock()
   private var stopped = false
-  private let canonical: String?
+  let approved: ApprovedTool?
 
-  init(canonical: String? = nil) { self.canonical = canonical }
+  init(approved: ApprovedTool? = nil) { self.approved = approved }
   func cancel() { lock.withLock { stopped = true } }
   var cancelled: Bool { lock.withLock { stopped } }
   func check() throws {
@@ -206,11 +253,14 @@ final class QuotaReadPermit: @unchecked Sendable {
   }
   func validate(_ command: URL) throws {
     try check()
-    if let canonical, command.resolvingSymlinksInPath().path != canonical {
+    if let approved, ApprovedTool.resolve(command, explicitSelection: approved.explicitSelection) != approved {
       throw CancellationError()
     }
   }
-  func launching<T>(_ command: URL, _ launch: () throws -> T) throws -> T {
+  func launching<T>(_ command: URL, executable: URL, _ launch: () throws -> T) throws -> T {
+    // Recheck both identities and the exact mode used for this spawn.
+    // A path-based spawn cannot guarantee an atomic file check.
+    if let approved, executable.path != (approved.runtime ?? command).path { throw CancellationError() }
     try validate(command)
     return try whileAllowed(launch)
   }
@@ -275,6 +325,35 @@ final class QuotaProcess {
 
   private static let toolPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
+  private static func header(_ file: URL, count: Int) throws -> Data {
+    let fd = Darwin.open(file.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+    guard fd >= 0 else { throw Failure.io }
+    defer { Darwin.close(fd) }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw Failure.io }
+    return try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: count) ?? Data()
+  }
+
+  private static func usesNode(_ file: URL) throws -> Bool {
+    let prefix = Data("#!/usr/bin/env node".utf8)
+    let bytes = try header(file, count: prefix.count + 2)
+    return bytes.starts(with: prefix + Data([10])) || bytes == prefix + Data([13, 10])
+  }
+
+  // Pin the runtime normally chosen by /usr/bin/env on our fixed PATH too.
+  static func automaticNode(_ script: URL, explicitSelection: Bool) throws -> URL? {
+    guard try usesNode(script) else { return nil }
+    if let sibling = try adjacentNode(script, explicitSelection: explicitSelection) { return sibling }
+    for folder in toolPath.split(separator: ":") {
+      let node = URL(fileURLWithPath: String(folder)).appendingPathComponent("node")
+      if FileManager.default.isExecutableFile(atPath: node.path) {
+        try verifyNativeNode(node)
+        return node
+      }
+    }
+    throw Failure.io
+  }
+
   // npm often symlinks a script into an NVM bin directory. Keep the original
   // selection when locating its sibling Node. Never add that directory to PATH.
   static func adjacentNode(_ script: URL, explicitSelection: Bool) throws -> URL? {
@@ -283,13 +362,7 @@ final class QuotaProcess {
     else { return nil }
     let folder = script.deletingLastPathComponent()
     guard !toolPath.split(separator: ":").contains(Substring(folder.path)) else { return nil }
-    let prefix = Data("#!/usr/bin/env node".utf8)
-    let source = try FileHandle(forReadingFrom: script)
-    defer { try? source.close() }
-    guard let header = try source.read(upToCount: prefix.count + 2),
-      header.starts(with: prefix + Data([10])) || header == prefix + Data([13, 10])
-    else { return nil }
-
+    guard try usesNode(script) else { return nil }
     let node = folder.appendingPathComponent("node")
     var info = stat()
     guard lstat(node.path, &info) == 0 else {
@@ -306,16 +379,19 @@ final class QuotaProcess {
       info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o6000 == 0,
       FileManager.default.isExecutableFile(atPath: node.path)
     else { throw Failure.io }
-    let runtime = try FileHandle(forReadingFrom: node)
-    defer { try? runtime.close() }
-    guard let bytes = try runtime.read(upToCount: 4),
+    try verifyNativeNode(node)
+    return node
+  }
+
+  private static func verifyNativeNode(_ node: URL) throws {
+    let bytes = try header(node, count: 4)
+    guard
       // Little-endian 64-bit Mach-O or a universal binary.
       [
         Data([0xcf, 0xfa, 0xed, 0xfe]), Data([0xca, 0xfe, 0xba, 0xbe]),
         Data([0xca, 0xfe, 0xba, 0xbf]),
       ].contains(bytes)
     else { throw Failure.io }
-    return node
   }
 
   init(
@@ -328,7 +404,13 @@ final class QuotaProcess {
     try permit?.validate(executable)
     try checkCancellation()
     deadline = DispatchTime.now() + timeout
-    let node = try Self.adjacentNode(executable, explicitSelection: explicitSelection)
+    let node: URL?
+    if let approved = permit?.approved {
+      guard approved.explicitSelection == explicitSelection else { throw CancellationError() }
+      node = approved.runtime
+    } else {
+      node = try Self.adjacentNode(executable, explicitSelection: explicitSelection)
+    }
     // A launch from a terminal can inherit a project directory and API
     // keys. Use a fresh, empty folder and minimal environment for every CLI.
     let files = FileManager.default
@@ -394,7 +476,7 @@ final class QuotaProcess {
     try checkActive()
     func launch() -> Int32 { posix_spawn(&pid, executable.path, &actions, &attributes, &argv, &env) }
     func trackedLaunch() throws -> Int32 { try Self.lifetime.launch(launch) }
-    let code = try permit?.launching(command, trackedLaunch) ?? trackedLaunch()
+    let code = try permit?.launching(command, executable: executable, trackedLaunch) ?? trackedLaunch()
     guard code == 0, pid > 1 else { throw Failure.io }
     return pid
   }

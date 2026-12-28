@@ -612,7 +612,7 @@ private enum DashboardSection: Hashable {
 
   func checkGemini(approved: ApprovedTool? = nil) {
     let collector = BackgroundCollection.shared
-    guard !checkingGemini, let token = collector.begin(.gemini, canonical: approved?.canonical) else { return }
+    guard !checkingGemini, let token = collector.begin(.gemini, approved: approved) else { return }
     geminiError = nil
     gemini = nil
     guard let command = approved?.file ?? Connections.shared.executable(.agy) else {
@@ -643,7 +643,7 @@ private enum DashboardSection: Hashable {
 
   func checkCodex(approved: ApprovedTool? = nil) {
     let collector = BackgroundCollection.shared
-    guard !checking, let token = collector.begin(.codex, canonical: approved?.canonical) else { return }
+    guard !checking, let token = collector.begin(.codex, approved: approved) else { return }
     codexError = nil
     usage = nil
     guard let command = approved?.file ?? Connections.shared.executable(.codex) else {
@@ -756,7 +756,7 @@ private struct DashboardView: View {
   var body: some View {
     ScrollViewReader { scroller in
       ScrollView {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 12) {
           Color.clear.frame(height: 0).id(DashboardSection.quickStart)
             .accessibilityHidden(true)
           if model.setupSaveFailed {
@@ -786,11 +786,11 @@ private struct DashboardView: View {
                   if !layout.showAI { preferences.change { $0.showAI = true } }
                   DispatchQueue.main.async { model.showAIOptions() }
                 }
+                Button("Session folders…") { UsageMetadata.show() }
                 Button("Read privacy guide", action: openPrivacyGuide)
               }
             }.panelStyle()
           }
-          workspaceBar
           if model.retentionPaused, let days = model.retentionDays {
             VStack(alignment: .leading, spacing: 6) {
               Label("Automatic deletion is paused. Check your Mac’s date and time before resuming.",
@@ -806,20 +806,22 @@ private struct DashboardView: View {
           if model.home {
             HomeHub { model.home = false }
           } else {
-          pageControls
           HStack(spacing: 6) {
             if let error = model.failure {
               Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
             } else if model.pending {
               ProgressView().controlSize(.small)
               Text("Reading local samples…")
-            } else if model.chart.through != nil {
-              if let last = model.chart.latest, let ts = number(last, "at") {
-                let date = Date(timeIntervalSince1970: ts)
-                Label("Last sample in period \(date.formatted(date: .abbreviated, time: .standard))",
-                  systemImage: "clock.arrow.circlepath")
-              } else {
-                Text("No samples in this period")
+            } else if let through = model.chart.through {
+              VStack(alignment: .leading, spacing: 4) {
+                periodLabel(through)
+                if let last = model.chart.latest, let ts = number(last, "at") {
+                  let date = Date(timeIntervalSince1970: ts)
+                  Label("Last sample \(date.formatted(date: .abbreviated, time: .standard))",
+                    systemImage: "clock.arrow.circlepath")
+                } else {
+                  Text("No samples in this period")
+                }
               }
             } else if let last = model.chart.latest, let ts = number(last, "at") {
               let date = Date(timeIntervalSince1970: ts)
@@ -857,8 +859,11 @@ private struct DashboardView: View {
             .id("\(model.chart.hours)-\(model.chart.through ?? 0)-\(model.metric.rawValue)-\(layout.sent)")
           if layout.showAI {
             VStack(alignment: .leading, spacing: 12) {
-              Text("Optional AI connections").font(.headline)
-            Button("Automatic checks…") { BackgroundCollection.shared.show() }
+              HStack {
+                Text("Optional AI connections").font(.headline).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button("Automatic checks…") { BackgroundCollection.shared.show() }
+              }
               Text(
                 "Use your signed-in tools. A saved path applies to this Mac, including Ask AI for Codex and Claude Code. Checking usage never sends a question."
               )
@@ -991,30 +996,26 @@ private struct DashboardView: View {
     .help("Choose how long to keep hardware samples in this profile")
   }
 
-  private var workspaceBar: some View {
-    HStack(spacing: 8) {
-      Button { ActivityTimeline.show() } label: { Label("Timeline", systemImage: "clock") }
-        .keyboardShortcut("t", modifiers: [.command, .shift])
-      Button { GitActivity.show() } label: { Label("Git activity", systemImage: "arrow.triangle.branch") }
-      Button { ScheduledReports.show() } label: { Label("Reports", systemImage: "doc.text") }
-      Button { QuotaDashboard.show() } label: { Label("AI usage", systemImage: "chart.bar") }
-      Spacer(minLength: 6)
-      ViewThatFits(in: .horizontal) {
-        dashboardTools.fixedSize()
-        dashboardTools.labelStyle(.iconOnly).fixedSize()
-      }
-    }.controlSize(.small)
+  private var tools: some View {
+    Menu {
+      Button("Git activity…") { GitActivity.show() }
+      Button("AI usage…") { QuotaDashboard.show() }
+      Divider()
+      Button("Mac layout…") { preferences.show() }
+      Button("Diagnostics…") { Diagnostics.shared.show() }
+      Button("Hardware alerts…") { HardwareAlerts.shared.show() }
+    } label: {
+      Label("Tools", systemImage: "wrench.and.screwdriver")
+    }
+    .fixedSize()
+    .help("Git activity, AI usage, Mac layout, diagnostics and hardware alerts")
   }
 
-  private var dashboardTools: some View {
-    HStack(spacing: 8) {
-      Button { preferences.show() } label: { Label("Mac layout", systemImage: "slider.horizontal.3") }
-        .help("Customize hardware tiles in This Mac")
-      Button { Diagnostics.shared.show() } label: { Label("Diagnostics", systemImage: "stethoscope") }
-        .help("Live diagnostics")
-      Button { HardwareAlerts.shared.show() } label: { Label("Alerts", systemImage: "bell") }
-        .help("Hardware alerts")
-    }
+  private func periodLabel(_ through: Int) -> some View {
+    let first = Date(timeIntervalSince1970: Double(through - model.chart.hours * 3600 + 1))
+    let last = Date(timeIntervalSince1970: Double(through))
+    return Text("\(first.formatted(date: .abbreviated, time: .shortened)) – \(last.formatted(date: .abbreviated, time: .shortened))")
+      .monospacedDigit().foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
   }
 
   private var pageControls: some View {
@@ -1029,15 +1030,6 @@ private struct DashboardView: View {
       }.labelStyle(.iconOnly)
         .help("Next period with saved samples")
         .disabled(model.pageEnds.isEmpty)
-      if let through = model.chart.through {
-        let first = Date(timeIntervalSince1970: Double(through - model.chart.hours * 3600 + 1))
-        let last = Date(timeIntervalSince1970: Double(through))
-        Text("\(first.formatted(date: .abbreviated, time: .shortened)) – \(last.formatted(date: .abbreviated, time: .shortened))")
-          .monospacedDigit()
-      } else {
-        Text("Latest period")
-      }
-      Spacer()
       Button("Back to now", action: model.goToLatest)
         .disabled(model.pageEnds.isEmpty)
     }
@@ -1045,67 +1037,79 @@ private struct DashboardView: View {
     .controlSize(.small)
   }
 
-  private var header: some View {
-    HStack {
-      Picker("Dashboard", selection: $model.home) {
-        Text("Home").tag(true)
-        Text("This Mac").tag(false)
-      }.labelsHidden().pickerStyle(.segmented).frame(width: 157)
-        .help("Home (⌘1) or This Mac (⌘2)")
-        .accessibilityHint("Command 1 opens Home. Command 2 opens This Mac.")
+  private var historyBar: some View {
+    HStack(spacing: 10) {
+      Picker("History range", selection: $model.hours) {
+        Text("1 hour").tag(1)
+        Text("24 hours").tag(24)
+        Text("7 days").tag(168)
+        Text("30 days").tag(720)
+      }
+      .labelsHidden().pickerStyle(.segmented).frame(width: 292)
+      .onChange(of: model.hours) { _, _ in
+        model.saveRange()
+        model.goToLatest()
+      }
+      .disabled(model.pending)
       Spacer()
-      if !model.home {
-        Picker("History range", selection: $model.hours) {
-          Text("1 hour").tag(1)
-          Text("24 hours").tag(24)
-          Text("7 days").tag(168)
-          Text("30 days").tag(720)
-        }
-        .labelsHidden().pickerStyle(.segmented).frame(width: 292)
-        .onChange(of: model.hours) { _, _ in
-          model.saveRange()
-          model.goToLatest()
-        }
-        .disabled(model.pending)
-      }
-      Button { AIWindow.show() } label: { Label("Ask AI", systemImage: "sparkles") }
-        .buttonStyle(.borderedProminent).keyboardShortcut("j")
-      if !model.home {
-        Button {
-          model.load()
+      Text(model.chart.through == nil ? "Latest period" : "Earlier period")
+        .font(.callout).foregroundStyle(.secondary)
+      pageControls
+      Button { model.load() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
+        .labelStyle(.iconOnly).help("Refresh history").keyboardShortcut("r").disabled(model.pending)
+    }
+  }
+
+  private var header: some View {
+    VStack(spacing: 10) {
+      HStack(spacing: 12) {
+        Picker("Dashboard", selection: $model.home) {
+          Text("Home").tag(true)
+          Text("This Mac").tag(false)
+        }.labelsHidden().pickerStyle(.segmented).frame(width: 157)
+          .help("Home (⌘1) or This Mac (⌘2)")
+          .accessibilityHint("Command 1 opens Home. Command 2 opens This Mac.")
+        Spacer()
+        Button { ActivityTimeline.show() } label: { Label("Timeline", systemImage: "clock") }
+          .keyboardShortcut("t", modifiers: [.command, .shift])
+          .buttonStyle(.borderless)
+        Button { ScheduledReports.show() } label: { Label("Reports", systemImage: "doc.text") }
+          .buttonStyle(.borderless)
+        tools
+        Button { AIWindow.show() } label: { Label("Ask AI", systemImage: "sparkles") }
+          .buttonStyle(.borderedProminent).keyboardShortcut("j")
+        Menu {
+          Button("Quick start", action: model.reopenQuickStart)
+          Button("Dashboard layouts…") { LayoutTransfer.show() }
+          Divider()
+          Button("Session activity…") { UsageMetadata.show() }
+          Button("Gemini CLI sessions…") { GeminiSessions.show() }
+          Divider()
+          retentionMenu
+          Button("Transfer hardware history…") { HistoryTransfer.show() }
+            .help("Export a backup of hardware readings or preview a file to import missing minutes")
+          if !model.home {
+            Button("Hardware report…") {
+              ReportWindow.show(model.chart, selection: model.meters.visible)
+            }.disabled(model.pending || model.chart.sampleCount == 0 || model.failure != nil)
+            Button("Clear history…", role: .destructive) { model.confirmWipe = true }
+              .disabled(model.pending)
+          }
+          Divider()
+          Button("Privacy guide", action: openPrivacyGuide)
+          Button("Software updates…") { AppUpdates.shared.show() }
         } label: {
-          Label("Refresh", systemImage: "arrow.clockwise")
-        }.labelStyle(.iconOnly).help("Refresh history").keyboardShortcut("r").disabled(
-          model.pending)
+          Label(model.home ? "Dashboard options" : "History options", systemImage: "ellipsis.circle")
+        }.menuStyle(.borderlessButton).menuIndicator(.hidden).labelStyle(.iconOnly).fixedSize()
+          .help("Quick Start, dashboard layouts, AI sessions, hardware history and privacy")
+          .accessibilityHint("Includes layouts, Gemini CLI sessions, and hardware history export and import")
       }
-      Menu {
-        Button("Quick start", action: model.reopenQuickStart)
-        Button("Dashboard layouts…") { LayoutTransfer.show() }
-        Divider()
-        Button("Session activity…") { UsageMetadata.show() }
-        Button("Gemini CLI sessions…") { GeminiSessions.show() }
-        Divider()
-        retentionMenu
-        Button("Transfer hardware history…") { HistoryTransfer.show() }
-          .help("Export a backup of hardware readings or preview a file to import missing minutes")
-        if !model.home {
-          Button("Hardware report…") {
-            ReportWindow.show(model.chart, selection: model.meters.visible)
-          }.disabled(model.pending || model.chart.sampleCount == 0 || model.failure != nil)
-          Button("Clear history…", role: .destructive) { model.confirmWipe = true }
-            .disabled(model.pending)
-        }
-        Divider()
-        Button("Privacy guide", action: openPrivacyGuide)
-        Button("Software updates…") { AppUpdates.shared.show() }
-      } label: {
-        Label(model.home ? "Dashboard options" : "History options", systemImage: "ellipsis.circle")
-      }.menuStyle(.borderlessButton).menuIndicator(.hidden).labelStyle(.iconOnly).fixedSize()
-        .help("Quick Start, dashboard layouts, AI sessions, hardware history and privacy")
-        .accessibilityHint("Includes layouts, Gemini CLI sessions, and hardware history export and import")
+      if !model.home { historyBar }
     }
     .padding(.horizontal, 22)
-    .padding(.top, 22)
+    .padding(.top, 12)
+    .padding(.bottom, 6)
+    .overlay(alignment: .bottom) { Divider() }
   }
 
   private func metricButton(_ item: Widget) -> some View {

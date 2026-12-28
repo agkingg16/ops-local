@@ -2,30 +2,6 @@ import AppKit
 import Combine
 import SwiftUI
 
-struct ApprovedTool: Codable, Equatable {
-  let command: String
-  let canonical: String
-  let explicitSelection: Bool
-  // Legacy schedules lack this field. Require a fresh approval instead of
-  // assigning the old path to whatever executable now occupies it.
-  var identity: Identity?
-  struct Identity: Codable, Equatable {
-    let device: dev_t
-    let inode: ino_t
-  }
-
-  static func resolve(_ file: URL, explicitSelection: Bool) -> Self? {
-    let canonical = file.resolvingSymlinksInPath().path
-    var info = stat()
-    guard lstat(canonical, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-          FileManager.default.isExecutableFile(atPath: canonical) else { return nil }
-    return Self(command: file.path, canonical: canonical, explicitSelection: explicitSelection,
-                identity: Identity(device: info.st_dev, inode: info.st_ino))
-  }
-
-  var file: URL { URL(fileURLWithPath: command) }
-}
-
 private struct Schedule: Codable {
   var enabled = false
   var minutes = 5
@@ -54,15 +30,22 @@ private struct Schedule: Codable {
   private var window: NSWindow?
   private var due: [QuotaSource: Date] = [:]
   private var expires = [QuotaSource: Date]()
+  private static let approvalMessage = "Approval required. Review the installation, then switch checks off and on."
+  @Published private var approvalRequired = Set<QuotaSource>()
   func status(_ source: QuotaSource, now: Date) -> String {
     if !enabled(source) { return "Off" }
+    if source == .codex || source == .gemini {
+      let tool = settings[source.id]?.tool
+      if tool?.identity == nil || tool?.launch == nil || approvalRequired.contains(source) {
+        return Self.approvalMessage
+      }
+    }
     if let expiresAt = expires[source], let checkedAt = checked[source],
        (now >= expiresAt || now < checkedAt) { return "Reading expired · awaiting next check" }
     return states[source] ?? "Waiting for check"
   }
 
   private var pending = [QuotaSource: QuotaReadPermit]()
-  private var automatic = Set<QuotaSource>()
   @Published private(set) var unsavedStop = false
   private var panel = PanelFreshness()
   @Published private var settings: [String: Schedule] = [:]
@@ -110,7 +93,7 @@ private struct Schedule: Codable {
   }
 
   private func approved(_ source: QuotaSource, current: ApprovedTool?) -> ApprovedTool? {
-    guard enabled(source), let expected = settings[source.id]?.tool, expected.identity != nil,
+    guard enabled(source), let expected = settings[source.id]?.tool, expected.identity != nil, expected.launch != nil,
           expected == current else { return nil }
     return expected
   }
@@ -141,6 +124,7 @@ private struct Schedule: Codable {
     guard save(schedule, for: source, stopping: !active) else { return }
     pending[source]?.cancel()
     due[source] = nil
+    approvalRequired.remove(source)
     if !active {
       expires[source] = nil
       checked[source] = nil
@@ -230,11 +214,13 @@ private struct Schedule: Codable {
     if source == .codex || source == .gemini {
       guard let expected = approved(source, current: resolved(source)) else {
         expires[source] = nil
-        states[source] = "Approval required. Review the installation, then switch checks off and on."
+        approvalRequired.insert(source)
+        states[source] = Self.approvalMessage
         Dashboard.clearQuota(source)
         QuotaDashboard.failed(source)
         return
       }
+      approvalRequired.remove(source)
       Dashboard.checkQuota(source, approved: expected)
       return
     }
@@ -264,11 +250,11 @@ private struct Schedule: Codable {
     }
   }
 
-  func begin(_ source: QuotaSource, canonical: String? = nil) -> QuotaReadPermit? {
+  func begin(_ source: QuotaSource, approved: ApprovedTool? = nil) -> QuotaReadPermit? {
     guard pending[source] == nil else { return nil }
-    let token = QuotaReadPermit(canonical: canonical)
+    if let approved, self.approved(source, current: approved) == nil { return nil }
+    let token = QuotaReadPermit(approved: approved)
     pending[source] = token
-    if canonical != nil { automatic.insert(source) }
     expires[source] = nil
     states[source] = "Checking…"
     return token
@@ -278,7 +264,6 @@ private struct Schedule: Codable {
   func finish(_ source: QuotaSource, _ token: QuotaReadPermit, usage: CodexUsage?, error: String) -> Bool {
     guard pending[source] === token else { return false }
     pending[source] = nil
-    let needsApproval = automatic.remove(source) != nil
     defer {
       if retryAfterPending.remove(source) != nil && enabled(source) {
         due[source] = nil
@@ -286,8 +271,9 @@ private struct Schedule: Codable {
       }
     }
     guard !token.cancelled else { return false }
-    if needsApproval && approved(source, current: resolved(source)) == nil {
-      states[source] = "Approval required. Review the installation, then switch checks off and on."
+    if let expected = token.approved, approved(source, current: resolved(source)) != expected {
+      approvalRequired.insert(source)
+      states[source] = Self.approvalMessage
       Dashboard.clearQuota(source)
       QuotaDashboard.failed(source)
       return false
@@ -445,14 +431,14 @@ extension BackgroundCollection {
     precondition(restored.dueSources(at: wake).isEmpty)
     ClaudeStatus.testFreshness()
     let toolID = ApprovedTool.Identity(device: 1, inode: 2)
-    let original = ApprovedTool(command: "/a/codex", canonical: "/app/codex", explicitSelection: true, identity: toolID)
+    let original = ApprovedTool(command: "/a/codex", canonical: "/app/codex", explicitSelection: true, identity: toolID, launch: .direct)
     restored.settings[QuotaSource.codex.id] = Schedule(enabled: true, minutes: 5, tool: original)
     restored.setInterval(.codex, minutes: 30)
     let saved = BackgroundCollection(directory: folder)
     precondition(saved.interval(.codex) == 30 && saved.approved(.codex, current: original) == original)
-    for alt in [ApprovedTool(command: "/b/codex", canonical: "/app/codex", explicitSelection: true, identity: toolID),
-                ApprovedTool(command: "/a/codex", canonical: "/other/codex", explicitSelection: true, identity: toolID),
-                ApprovedTool(command: "/a/codex", canonical: "/app/codex", explicitSelection: false, identity: toolID)] {
+    for alt in [ApprovedTool(command: "/b/codex", canonical: "/app/codex", explicitSelection: true, identity: toolID, launch: .direct),
+                ApprovedTool(command: "/a/codex", canonical: "/other/codex", explicitSelection: true, identity: toolID, launch: .direct),
+                ApprovedTool(command: "/a/codex", canonical: "/app/codex", explicitSelection: false, identity: toolID, launch: .direct)] {
       precondition(saved.approved(.codex, current: alt) == nil)
     }
     let cli = folder.appendingPathComponent("codex")
@@ -463,6 +449,13 @@ extension BackgroundCollection {
     legacy.identity = nil
     saved.settings[QuotaSource.codex.id]?.tool = legacy
     precondition(saved.approved(.codex, current: legacy) == nil)
+    legacy = initial
+    legacy.launch = nil
+    saved.settings[QuotaSource.codex.id]?.tool = legacy
+    saved.setInterval(.codex, minutes: 15)
+    let oldSchedule = BackgroundCollection(directory: folder)
+    precondition(oldSchedule.status(.codex, now: Date()) == Self.approvalMessage)
+    precondition(oldSchedule.interval(.codex) == 15 && oldSchedule.approved(.codex, current: initial) == nil)
     saved.settings[QuotaSource.codex.id]?.tool = initial
     precondition(saved.approved(.codex, current: initial) != nil)
     try FileManager.default.moveItem(at: cli, to: folder.appendingPathComponent("old-cli"))
@@ -471,24 +464,34 @@ extension BackgroundCollection {
     let replacement = ApprovedTool.resolve(cli, explicitSelection: true)!
     precondition(initial.canonical == replacement.canonical && initial.identity != replacement.identity)
     precondition(saved.approved(.codex, current: replacement) == nil)
+    saved.configure(.codex, enabled: true, minutes: 10)
+    let changedInterval = BackgroundCollection(directory: folder)
+    precondition(changedInterval.interval(.codex) == 10)
+    precondition(changedInterval.approved(.codex, current: replacement) == nil)
+    precondition(changedInterval.approved(.codex, current: initial) == initial)
     let command = folder.appendingPathComponent("fixture")
     let one = folder.appendingPathComponent("one")
     let two = folder.appendingPathComponent("two")
     try Data().write(to: one)
     try Data().write(to: two)
     try FileManager.default.createSymbolicLink(at: command, withDestinationURL: one)
-    let permit = saved.begin(.codex, canonical: command.resolvingSymlinksInPath().path)!
+    for target in [one, two] {
+      try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: target.path)
+    }
+    let pinned = ApprovedTool.resolve(command, explicitSelection: true)!
+    saved.settings[QuotaSource.codex.id]?.tool = pinned
+    let permit = saved.begin(.codex, approved: pinned)!
     var launches = 0
-    try permit.launching(command) { launches += 1 }
+    try permit.launching(command, executable: command) { launches += 1 }
     try FileManager.default.removeItem(at: command)
     try FileManager.default.createSymbolicLink(at: command, withDestinationURL: two)
-    _ = try? permit.launching(command) { launches += 1 }
+    _ = try? permit.launching(command, executable: command) { launches += 1 }
     saved.changed(.codex)
     precondition(!saved.enabled(.codex) && permit.cancelled && launches == 1)
     precondition(!saved.finish(.codex, permit, usage: reading, error: ""))
     let revoked = QuotaReadPermit()
     revoked.cancel()
-    _ = try? revoked.launching(command) { launches += 1 }
+    _ = try? revoked.launching(command, executable: command) { launches += 1 }
     precondition(launches == 1 && (try? revoked.check()) == nil)
     let running = QuotaReadPermit()
     let child = try QuotaProcess(URL(fileURLWithPath: "/bin/cat"), [], timeout: 2, permit: running)

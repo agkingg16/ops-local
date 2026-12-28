@@ -63,7 +63,7 @@ if [[ "${1:-}" == --source ]]; then
         Sensors/{main.c,health.h} scripts/{Icon.swift,verify-preview.py} Tests/PreviewVerifierChecks.py \
         Tests/{ProfileChecks,AskChecks,ConnectionChecks,SensorProbeChecks,HistoryTests,LocalChatChecks}.swift \
         Tests/{ClaudeStatusChecks,CodexChecks,GeminiStatusChecks}.swift \
-        scripts/{audit,source,verify-clean,install-local,preflight,package,test}.sh; do
+        scripts/{audit,source,verify-clean,finalize-release,install-local,preflight,package,test}.sh; do
         [[ -f "$source_dir/$path" && ! -L "$source_dir/$path" && -s "$source_dir/$path" ]] || {
             echo "Missing, empty or linked source file: $path" >&2; exit 1
         }

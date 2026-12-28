@@ -384,7 +384,14 @@ private struct MetadataResult: Sendable {
   var updated: Date?
   var status: String?
   var incomplete = false
-  var partial: Bool { incomplete || files == 0 || events.isEmpty || skipped > 0 || malformed > 0 || conflicts > 0 }
+  // Unreadable files or rows may affect any range. Known event gaps only
+  // affect the period containing that event. Diagnostics cover the full scan.
+  var scanGaps: Bool { files == 0 || events.isEmpty || skipped > 0 || malformed > 0 }
+  var partial: Bool { scanGaps || incomplete || conflicts > 0 }
+
+  mutating func finishCoverage() {
+    incomplete = events.values.contains { $0.pair == nil || $0.session == nil }
+  }
 
   func expires(minutes: Int) -> Date? {
     updated?.addingTimeInterval(Double(minutes * 60 + 120))
@@ -587,9 +594,7 @@ private actor TranscriptEngine {
     } else if result.events.isEmpty {
       result.status = result.malformed == 0 ? "No supported events in the last 30 days." : "No usable events. Some records were unreadable."
     }
-    if result.status == nil && result.events.values.contains(where: { $0.pair == nil }) {
-      result.incomplete = true
-    }
+    result.finishCoverage()
     cache = fresh
     cacheTime = now
     if result.files > 0 { result.updated = now }
@@ -603,6 +608,15 @@ private struct UsageAggregate: Identifiable {
   var events = 0, incomplete = 0, priced = 0
   var input: Int64 = 0, output: Int64 = 0
   var estimate = 0.0
+  var displayedEstimate: String {
+    guard priced > 0, priced <= events, estimate.isFinite, estimate >= 0 else { return "—" }
+    if estimate > 0 && estimate < 0.01 { return "<$0.01" }
+    return estimate.formatted(.currency(code: "USD"))
+  }
+  var pricingCoverage: String? {
+    guard priced > 0 && priced < events else { return nil }
+    return "\(priced)/\(events) priced"
+  }
   mutating func add(_ event: MetadataEvent, rates: [String: ManualRate]) {
     events += 1
     guard let counts = event.pair else { incomplete += 1; return }
@@ -618,7 +632,9 @@ private struct UsageAggregate: Identifiable {
 private struct SessionTotals {
   var all = UsageAggregate(id: "All")
   var sessions = Set<MetadataID>()
-  var unknownModels = 0, unknownProjects = 0, unidentifiedEvents = 0
+  var unknownModels = 0, unknownProjects = 0, unidentifiedEvents = 0, conflicts = 0
+  var partial: Bool { scanGaps || all.incomplete > 0 || unidentifiedEvents > 0 }
+  private let scanGaps: Bool
   var byModel = [String:UsageAggregate]()
   var byProject = [String:UsageAggregate]()
   init(_ result: MetadataResult, rates: [String: ManualRate], hours: Int, now: Date = Date()) {
@@ -627,9 +643,11 @@ private struct SessionTotals {
   }
   init(_ result: MetadataResult, rates: [String: ManualRate], from start: Date, to end: Date,
        groupLabels: Bool = true) {
+    scanGaps = result.scanGaps
     for event in result.events.values where event.at >= start && event.at < end {
       all.add(event, rates: rates)
       if let session = event.session { sessions.insert(session) } else { unidentifiedEvents += 1 }
+      if event.conflicted { conflicts += 1 }
       if event.model == nil { unknownModels += 1 }
       if event.project == nil { unknownProjects += 1 }
       guard groupLabels else { continue }
@@ -730,6 +748,9 @@ private struct SessionTotals {
     picker.canChooseFiles = false
     picker.allowsMultipleSelection = false
     picker.resolvesAliases = false
+    // Suggest only after Choose folder. Validate the actual selection again below.
+    let suggested = URL(fileURLWithPath: (tool.hint as NSString).expandingTildeInPath, isDirectory: true)
+    if TranscriptEngine.identity(suggested) != nil { picker.directoryURL = suggested }
     picker.message = "Choose a trusted local \(tool.rawValue) session folder. Enable collection separately."
     picker.prompt = "Select folder"
     guard picker.runModal() == .OK, let url = picker.url else { return }
@@ -799,8 +820,24 @@ private struct SessionTotals {
   }
 
   func summary(from: Date, to: Date) -> UsageMetadataSummary {
-    var summary = UsageMetadataSummary(provider: tool.rawValue)
-    let view = SessionTotals(result, rates: settings.rates, from: from, to: to, groupLabels: false)
+    result.summary(provider: tool.rawValue, settings: settings, busy: busy, from: from, to: to, at: Date())
+  }
+}
+
+private extension MetadataResult {
+  func summary(provider: String, settings: TranscriptSettings, busy: Bool,
+               from: Date, to: Date, at now: Date) -> UsageMetadataSummary {
+    var summary = UsageMetadataSummary(provider: provider)
+    summary.updated = updated
+    summary.status = settings.enabled
+      ? scanStatus(at: now, minutes: settings.minutes, busy: busy) : "Paused"
+    // Revoked or stale indexes must not contribute counts or prices, even
+    // when a caller forgets to inspect the source status.
+    guard summary.status == nil else {
+      summary.partial = true
+      return summary
+    }
+    let view = SessionTotals(self, rates: settings.rates, from: from, to: to, groupLabels: false)
     summary.sessions = view.sessions.count
     summary.unidentifiedEvents = view.unidentifiedEvents
     summary.unknownModels = view.unknownModels
@@ -811,9 +848,7 @@ private struct SessionTotals {
     summary.priced = totals.priced
     summary.estimate = totals.priced == 0 ? nil : totals.estimate
     summary.incomplete = totals.incomplete
-    summary.updated = result.updated
-    summary.status = result.scanStatus(at: Date(), minutes: settings.minutes, busy: busy)
-    summary.partial = result.partial || !settings.enabled || summary.status != nil || totals.incomplete > 0
+    summary.partial = view.partial
     return summary
   }
 }
@@ -830,7 +865,10 @@ private struct TranscriptPanel: View {
         Spacer()
         Picker("Provider", selection: $tool) {
           ForEach(TranscriptTool.allCases) { source in Text(source.rawValue).tag(source) }
-        }.pickerStyle(.segmented).labelsHidden().frame(width: 380)
+        }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 380)
+        Button("Gemini CLI…") { GeminiSessions.show() }
+          .fixedSize()
+          .help("Open Gemini CLI sessions for this profile")
       }
       Text("Optional · Read local session logs for this profile. Only usage fields are decoded. No prompts, answers or tool contents are saved or sent.")
         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -912,8 +950,12 @@ private struct SourcePanel: View {
       Text(item.events.formatted()).frame(width: 64,alignment:.trailing)
       Text(item.incomplete == item.events ? "—" : item.input.formatted()).frame(width: 102,alignment:.trailing)
       Text(item.incomplete == item.events ? "—" : item.output.formatted()).frame(width: 98,alignment:.trailing)
-      Text(item.priced == 0 ? "—" : item.estimate.formatted(.currency(code: "USD").precision(.fractionLength(2...5))))
-        .frame(width: 112,alignment:.trailing)
+      VStack(alignment: .trailing, spacing: 1) {
+        Text(item.displayedEstimate)
+        if let coverage = item.pricingCoverage {
+          Text(coverage).font(.caption).foregroundStyle(.secondary)
+        }
+      }.frame(width: 112, alignment: .trailing)
       if !projects {
         Button(source.settings.rates[item.id] == nil ? "Set rate" : "Edit rate") {
           editing = item.id
@@ -944,11 +986,15 @@ private struct SourcePanel: View {
       }
       Text("\(all.events.formatted()) events · \(totals.sessions.count.formatted()) identified sessions · \(all.incomplete.formatted()) incomplete · \(all.priced.formatted()) priced")
         .font(.headline)
+      if totals.unidentifiedEvents > 0 || all.incomplete > 0 {
+        Text("Partial · \(totals.unidentifiedEvents.formatted()) missing session IDs · \(all.incomplete.formatted()) missing token counts · \(totals.conflicts.formatted()) conflicts")
+          .font(.callout).foregroundStyle(.orange)
+      }
       if totals.unknownModels > 0 || totals.unknownProjects > 0 {
         Text("Unknown model · \(totals.unknownModels.formatted())    Unknown project · \(totals.unknownProjects.formatted())")
           .font(.callout).foregroundStyle(.secondary)
       }
-      Text("Totals include only events with both counts. Estimates include only models with rates. Project labels are working-folder names. Equal names are grouped.")
+      Text("Tokens require both counts. Estimates use current rates for all dates and omit unpriced events. Project labels are working-folder names. Equal names are grouped.")
         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       if let editing { pricing(editing) }
       HStack {
@@ -996,8 +1042,8 @@ private struct SourcePanel: View {
                 .fixedSize(horizontal: false, vertical: true)
               Spacer()
             } else {
-              if result.partial {
-                Text("Partial · \(result.skipped) skipped · \(result.malformed) unreadable records · \(result.conflicts) uncertain counts. Check permissions and folder choice.")
+              if result.scanGaps {
+                Text("Partial · \(result.skipped) skipped · \(result.malformed) unreadable records. Check permissions and folder choice.")
                   .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
               }
               breakdown(SessionTotals(result, rates: source.settings.rates, hours: hours, now: now))
@@ -1252,6 +1298,52 @@ enum UsageMetadata {
     do { try fixtures() } catch { fatalError("Session metadata tests failed: \(error)") }
   }
 
+  private static func coverageChecks(_ now: Date) {
+    let key = SHA256.hash(data: Data("fixture".utf8))
+    let other = SHA256.hash(data: Data("second".utf8))
+    let recent = MetadataEvent(at: now, model: "test", project: "sample", session: key, pair: UsagePair(1, 1))
+    var result = MetadataResult(files: 1, events: [key: recent], updated: now)
+    var settings = TranscriptSettings(enabled: true, minutes: 5, rates: ["test": ManualRate(input: 1, output: 1)])
+    let end = now.addingTimeInterval(1)
+    let expiry = result.expires(minutes: settings.minutes)!
+    func read(_ at: Date, busy: Bool = false) -> UsageMetadataSummary {
+      result.summary(provider: "fixture", settings: settings, busy: busy, from: now, to: end, at: at)
+    }
+    let fresh = read(expiry.addingTimeInterval(-1))
+    precondition(!fresh.partial && fresh.events == 1 && fresh.tokens == 2 && fresh.priced == 1)
+    precondition(fresh.estimate == 0.000002)
+    let stale = read(expiry)
+    precondition(stale.status == "Scan stale")
+    let busy = read(now, busy: true)
+    settings.enabled = false
+    let paused = read(now)
+    for hidden in [stale, busy, paused] {
+      precondition(hidden.partial && hidden.events == 0 && hidden.sessions == 0)
+      precondition(hidden.tokens == 0 && hidden.priced == 0 && hidden.estimate == nil)
+    }
+    settings.enabled = true
+    result.events[other] = MetadataEvent(at: now.addingTimeInterval(-86400), model: nil,
+                                         project: nil, session: nil, pair: nil)
+    result.finishCoverage()
+    precondition(result.partial && !read(now).partial)
+    result.skipped = 1
+    precondition(read(now).partial)
+    result.skipped = 0
+    result.events[other] = MetadataEvent(at: now, model: "unpriced", project: "sample",
+                                         session: nil, pair: UsagePair(0, 0))
+    result.finishCoverage()
+    let missing = read(now)
+    precondition(result.partial && missing.partial && missing.unidentifiedEvents == 1 && missing.incomplete == 0)
+    let panel = SessionTotals(result, rates: settings.rates, from: now, to: end)
+    precondition(panel.partial && panel.byProject["sample"]?.pricingCoverage == "1/2 priced")
+    precondition(panel.byModel["test"]?.displayedEstimate == "<$0.01")
+    precondition(panel.byModel["unpriced"]?.displayedEstimate == "—")
+    settings.rates["test"] = ManualRate(input: 0, output: 0)
+    let zero = SessionTotals(result, rates: settings.rates, from: now, to: end).all
+    precondition(zero.displayedEstimate != "—" && zero.displayedEstimate != "<$0.01")
+    precondition(read(now).estimate == 0)
+  }
+
   private static func fixtures() throws {
     let fs = FileManager.default
     let folder = fs.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -1272,6 +1364,7 @@ enum UsageMetadata {
     precondition(SessionTotals(result, rates: rates, from: now.addingTimeInterval(-1), to: now).all.events == 0)
     let brief = SessionTotals(result, rates: rates, from: now, to: now.addingTimeInterval(1), groupLabels: false)
     precondition(brief.unidentifiedEvents == 1 && brief.sessions.isEmpty)
+    coverageChecks(now)
     result.updated = now
     precondition(result.scanStatus(at: now, minutes: 5, busy: true) == "Scanning")
     let expiry = result.expires(minutes: 5)!
@@ -1371,7 +1464,11 @@ enum UsageMetadata {
     precondition(sessionSource.settings.identity == fixture.identity)
     sessionSource.refresh()
     precondition(sessionSource.busy)
+    let busyState = sessionSource.summary(from: .distantPast, to: Date())
+    precondition(busyState.status == "Scanning" && busyState.partial && busyState.estimate == nil)
     sessionSource.pause(forget: true)
+    let paused = sessionSource.summary(from: .distantPast, to: Date())
+    precondition(paused.status == "Paused" && paused.partial && paused.events == 0 && paused.estimate == nil)
     sessionSource.tick()
     precondition(!sessionSource.busy && sessionSource.result.events.isEmpty && sessionSource.settings.path == nil)
     try JSONEncoder().encode(fixture).write(to: file, options: .atomic)

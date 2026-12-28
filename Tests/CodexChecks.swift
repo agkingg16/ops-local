@@ -13,6 +13,50 @@ enum CodexChecks {
     } catch { fatalError("Unexpected error \(error)") }
   }
 
+  static func checkApproval(in folder: URL) throws {
+    let files = FileManager.default
+    let cli = folder.appendingPathComponent("codex")
+    let runtime = folder.appendingPathComponent("node")
+    try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+    func install(_ file: URL, _ bytes: Data) throws {
+      try bytes.write(to: file, options: .atomic)
+      try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+    }
+    var launches = 0
+    try install(cli, Data("direct".utf8))
+    let direct = ApprovedTool.resolve(cli, explicitSelection: true)!
+    let first = QuotaReadPermit(approved: direct)
+    try first.validate(cli)
+    try install(cli, Data("new".utf8))
+    _ = try? first.launching(cli, executable: cli) { launches += 1 }
+    precondition(launches == 0)
+
+    // No fixture file is executed. Count only calls crossing the permit gate.
+    let native = Data([0xcf, 0xfa, 0xed, 0xfe])
+    try install(runtime, native)
+    try install(cli, Data("#!/usr/bin/env node\n".utf8))
+    let expected = ApprovedTool.resolve(cli, explicitSelection: true)!
+    let saved = try JSONDecoder().decode(ApprovedTool.self, from: JSONEncoder().encode(expected))
+    precondition(saved == expected && saved.runtime?.path == runtime.path)
+    let permit = QuotaReadPermit(approved: saved)
+    try permit.launching(cli, executable: runtime) { launches += 1 }
+    _ = try? permit.launching(cli, executable: cli) { launches += 1 }
+    precondition(launches == 1)
+    try install(runtime, native)
+    _ = try? permit.launching(cli, executable: runtime) { launches += 1 }
+    precondition(launches == 1)
+    let updated = ApprovedTool.resolve(cli, explicitSelection: true)!
+    let current = QuotaReadPermit(approved: updated)
+    let writer = try FileHandle(forWritingTo: cli)
+    try writer.write(contentsOf: Data("direct".utf8))
+    try writer.close()
+    let changed = ApprovedTool.resolve(cli, explicitSelection: true)!
+    precondition(changed.identity == updated.identity && changed.launch != updated.launch)
+    _ = try? current.launching(cli, executable: runtime) { launches += 1 }
+    precondition(launches == 1)
+    print("Synthetic CLI replacement, launch mode and runtime identity checks passed")
+  }
+
   static func main() async throws {
     let single =
       #"{"accountId":"sensitive","rateLimits":{"primary":{"usedPercent":0,"windowDurationMins":300,"resetsAt":1900000000},"secondary":null},"rateLimitResetCredits":{"availableCount":2,"credits":null}}"#
@@ -49,6 +93,7 @@ enum CodexChecks {
     try files.createDirectory(
       at: fake.deletingLastPathComponent(), withIntermediateDirectories: true)
     defer { try? files.removeItem(at: root) }
+    try checkApproval(in: root)
     precondition(CodexConnector.detect(executable: bundle) == nil)
     precondition(CodexConnector.detect(executable: root) == nil)
     func mock(_ body: String) throws {

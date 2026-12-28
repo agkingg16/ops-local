@@ -51,7 +51,7 @@ window placement and the optional login item.
 
 ## Home and local activity readers
 
-The following controls describe the 0.10.2 local preview. Closing a window
+The following controls describe the 0.10.3 local preview. Closing a window
 leaves enabled readers running. Quit each profile separately to stop its
 readers. A named profile has its own files under `Profiles/<name>/` inside
 the support folder. Profiles share the current macOS user’s permissions,
@@ -72,7 +72,7 @@ in place.
 
 | File in this profile | Saved locally | Stop or remove |
 | --- | --- | --- |
-| `collection.json` | Limit check switches and intervals. Codex and Antigravity approvals include the original and resolved CLI paths, selection mode, device and inode. | Turn off each source in **Automatic checks…**. Disabling a CLI check clears its approval there. **Use automatic** separately forgets the explicit selection in `tools.json`. |
+| `collection.json` | Limit check switches and intervals. Codex and Antigravity approvals include the original and resolved CLI paths, selection and launch modes, device and inode. Node launchers also store the runtime paths, device and inode. | Turn off each source in **Automatic checks…**. Disabling a CLI check clears its approval there. **Use automatic** separately forgets the explicit selection in `tools.json`. |
 | `usage-claude.json`, `usage-codex.json`, `usage-antigravity.json` | Absolute session folder path, device and inode, enabled state, interval and model names with any manually entered rates | Pause to clear in-memory results. **Forget…** also removes the folder selection and rates. |
 | `gemini-sessions.json` | Gemini CLI folder path, device and inode, and collection switch | Turn off **Collect while open** to clear in-memory results. **Forget folder** removes the selection. |
 | `app-activity.json` | Selected bundle IDs, sampling choices and estimated seconds per hour | **Pause** retains totals. Remove an app to clear its rows or **Reset activity…** to clear all selected apps and totals. |
@@ -80,7 +80,7 @@ in place.
 
 Automatic Codex and Antigravity checks compare the installed tool with the
 saved approval before a check and before accepting its result. A mismatch
-or an older approval without a file identity requires you to review the
+or an older approval missing the launch mode or file identity requires you to review the
 installation and switch checks off and on again. Paths can reveal your
 username. File identity checks cannot detect every in-place edit or verify
 the publisher. Manual checks and **Ask AI** have separate controls.

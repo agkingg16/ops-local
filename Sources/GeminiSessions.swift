@@ -379,6 +379,9 @@ private struct GeminiLocation: Codable, Sendable {
     picker.canChooseDirectories = true
     picker.canChooseFiles = false
     picker.resolvesAliases = false
+    let suggested = FileManager.default.homeDirectoryForCurrentUser
+      .appendingPathComponent(".gemini/tmp", isDirectory: true)
+    if (try? GeminiLocation(suggested)) != nil { picker.directoryURL = suggested }
     picker.message = "Choose the Gemini CLI tmp folder. Enable collection separately."
     picker.prompt = "Select folder"
     guard picker.runModal() == .OK, let url = picker.url else { return }
@@ -511,7 +514,7 @@ private struct GeminiSessionPanel: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
       Text("Gemini CLI sessions").font(.largeTitle.bold())
-      Text("Choose ~/.gemini/tmp using ⇧⌘G. Reads session-*.json and .jsonl under each project’s chats folder every 15 minutes while open. No sign-in or network access.")
+      Text("Choose ~/.gemini/tmp, then turn on collection. Use ⇧⌘G to enter the path if needed. Reads session-*.json and .jsonl in each project’s chats folder every 15 minutes while open. No sign-in or network access.")
         .fixedSize(horizontal: false, vertical: true)
       HStack {
         Button("Choose folder…") { model.choose() }

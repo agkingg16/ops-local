@@ -156,7 +156,7 @@ class DistributionAudit(unittest.TestCase):
                      "Sources/UsageMetadata.swift", "Sources/QuotaDashboard.swift", "Sources/WorkflowResults.swift",
                      "Sources/ProfilePicker.swift", "Sources/DashboardPreferences.swift", "Sources/AppUpdates.swift", "Sources/DuetPanelReader.swift",
                      "Sources/LayoutTransfer.swift", "Sources/HistoryTransfer.swift",
-                     "scripts/install-local.sh", "scripts/audit.sh", "Tests/ProfileChecks.swift"):
+                     "scripts/install-local.sh", "scripts/finalize-release.sh", "scripts/audit.sh", "Tests/ProfileChecks.swift"):
             with self.subTest(name=name):
                 target = self.source / name
                 saved = target.rename(target.with_suffix(".absent"))
