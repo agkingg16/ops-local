@@ -1,5 +1,8 @@
 import AppKit
 import Darwin
+#if OPS_TEST
+  import IOKit.ps
+#endif
 
 umask(0o077)
 let arguments = Array(CommandLine.arguments.dropFirst())
@@ -53,6 +56,7 @@ if arguments.contains("--claude-statusline") {
   if CommandLine.arguments.contains("--self-test") {
     #if OPS_TEST
       Capacity.check()
+      HardwareReport.check()
     #endif
     for (flag, expected) in [(Int32(1), "Normal"), (2, "Warning"), (4, "Critical")] {
       let level = LivePressure(rawValue: flag)!
@@ -65,6 +69,71 @@ if arguments.contains("--claude-statusline") {
     let hot = Widget.temperature.menuReading(["cpu_temp_c": 100], alternate: true)
     precondition(hot.value == "212°" && hot.label == "CPU °F" && hot.spoken.contains("Fahrenheit"))
     precondition(Widget.temperature.menuReading([:], alternate: true).value == "—")
+    var power: Fields = [
+      kIOPSTypeKey: kIOPSInternalBatteryType, kIOPSIsPresentKey: true,
+      kIOPSPowerSourceStateKey: kIOPSBatteryPowerValue, kIOPSIsChargingKey: false,
+      kIOPSCurrentCapacityKey: 60, kIOPSMaxCapacityKey: 80,
+      kIOPSTimeToFullChargeKey: 39, kIOPSTimeToEmptyKey: 125,
+    ]
+    func batteryFields(_ raw: Fields) -> Fields {
+      guard let power = BatteryReading(raw) else { return [:] }
+      var result: Fields = ["power": power]
+      result["battery"] = power.percent
+      return result
+    }
+    func details(_ raw: Fields) -> [String: String] {
+      Dictionary(uniqueKeysWithValues: Widget.battery.format(batteryFields(raw)).2)
+    }
+    precondition(BatteryReading(power)?.percent == 75)
+    func timeMenu(_ raw: Fields) -> MenuReading {
+      Widget.battery.menuReading(batteryFields(raw), alternate: true)
+    }
+    precondition(timeMenu(power).value == "2h 5m" && timeMenu(power).label == "Time left")
+    precondition(Widget.battery.menuReading(batteryFields(power), alternate: false).value == "75%")
+    precondition(details(power)["Time remaining"] == "2h 5m")
+    precondition(details(power)["Power source"] == "Battery")
+    power[kIOPSIsChargingKey] = true
+    precondition(details(power)["Charging"] == "—" && BatteryReading(power)?.minutes == nil)
+    power[kIOPSIsChargingKey] = false
+    power[kIOPSPowerSourceStateKey] = kIOPSACPowerValue
+    precondition(details(power)["Battery estimate"] == "Not charging")
+    precondition(timeMenu(power).value == "75%" && timeMenu(power).spoken.contains("Not charging"))
+    power[kIOPSIsChargingKey] = true
+    precondition(details(power)["Time to full"] == "39m")
+    precondition(timeMenu(power).label == "To full" && timeMenu(power).value == "39m")
+    power[kIOPSTimeToFullChargeKey] = -1
+    precondition(details(power)["Time to full"] == "Calculating")
+    precondition(timeMenu(power).value == "75%" && timeMenu(power).spoken.contains("Calculating"))
+    power[kIOPSTimeToFullChargeKey] = 0
+    precondition(details(power)["Time to full"] == "0m")
+    for invalid: Any in [true, -3, 4.5, Double.nan, "60", UInt64.max] {
+      power[kIOPSTimeToFullChargeKey] = invalid
+      precondition(details(power)["Time to full"] == "—")
+    }
+    power[kIOPSTimeToFullChargeKey] = 37
+    power[kIOPSIsChargingKey] = 1
+    precondition(details(power)["Charging"] == "—" && BatteryReading(power)?.minutes == nil)
+    power[kIOPSIsChargingKey] = true
+    power[kIOPSPowerSourceStateKey] = kIOPSOffLineValue
+    precondition(details(power)["Power source"] == "—" && BatteryReading(power)?.minutes == nil)
+    power[kIOPSCurrentCapacityKey] = 81
+    precondition(BatteryReading(power)?.percent == nil)
+    power[kIOPSIsPresentKey] = false
+    precondition(BatteryReading(power) == nil)
+    power[kIOPSIsPresentKey] = true
+    power[kIOPSTypeKey] = "USB accessory"
+    precondition(BatteryReading(power) == nil)
+    precondition(details([:])["Power source"] == "—")
+    precondition(timeMenu([:]).value == "—" && timeMenu([:]).spoken == "Battery unavailable")
+    let profile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    do {
+      try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: false)
+      defer { try? FileManager.default.removeItem(at: profile) }
+      let settings = MeterSelection(directory: profile)
+      precondition(!settings.alternate(.battery) && settings.setAlternate(.battery, true))
+      precondition(MeterSelection(directory: profile).alternate(.battery))
+    } catch { fatalError("Battery menu settings check failed") }
+    print("Battery direction, estimates, absent hardware and malformed readings passed")
     var a = Counters()
     var b = Counters()
     a.data[1] = (1, 1)
@@ -101,6 +170,7 @@ if arguments.contains("--claude-statusline") {
     _ = sampler.read()
     Thread.sleep(forTimeInterval: 2)
     let sample = sampler.read()
+    print("power", Widget.battery.format(sample).2.prefix(3))
     print("pressure", (sample["pressure"] as? LivePressure)?.label ?? "Unavailable")
     let keys = [
       "cpu", "ram", "total", "free", "disk", "disk_used", "read", "write", "download", "upload",

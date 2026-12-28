@@ -268,7 +268,26 @@ enum Dashboard {
       }
       precondition(sample.chart.series["cpu"]?.points.count == 45)
       sample.chart.through = Int(Date.now.timeIntervalSince1970)
+      sample.chart.windowEnd = sample.chart.through
+      let missing = TrendView(metric: .cpu, chart: sample.chart)
+      precondition(missing.comparison.contains("No CPU readings") && missing.comparisonDetail.isEmpty)
+      sample.chart.previous["cpu"] = History.Baseline(mean: 9, count: 1)
+      let sparse = TrendView(metric: .cpu, chart: sample.chart)
+      precondition(sparse.comparison.contains("at least two") && sparse.comparisonDetail.contains("1 reading."))
+      sample.chart.previous["cpu"] = History.Baseline(mean: 19, count: 42)
+      sample.chart.previous["ram"] = History.Baseline(mean: 15, count: 35)
+      sample.chart.previous["download"] = History.Baseline(mean: 1.9, count: 40)
+      sample.chart.previous["cpu_temp_c"] = History.Baseline(mean: 70, count: 45)
+      let ramDelta = TrendView(metric: .ram, chart: sample.chart)
+      precondition(ramDelta.comparison.contains("down 2.5 GiB"))
+      let receivedDelta = TrendView(metric: .network, chart: sample.chart)
+      precondition(receivedDelta.comparison.contains("down 512.0 KiB/s"))
+      let temperatureDelta = TrendView(metric: .temperature, chart: sample.chart)
+      precondition(temperatureDelta.comparison.contains("No change"))
       let trend = TrendView(metric: .cpu, chart: sample.chart)
+      precondition(trend.comparison.contains("percentage points") && trend.comparison.contains("previous 30 days"))
+      precondition(trend.comparisonDetail.contains("45 readings") && trend.comparisonDetail.contains("42 readings"))
+      print("Verified metric comparison units, unavailable baselines, minimum samples and coverage labels.")
       let point = Reading(bucket: 100, time: 180_060, value: 25, count: 3)
       let label = trend.describe(point)
       precondition(label.contains("30-min mean") && label.contains("3 readings") && label.contains("25.0%"))
@@ -413,6 +432,7 @@ private enum DashboardSection: Hashable {
           let latest = next.latest?[key]
           next.latest?[alias] = latest
           next.series[alias] = next.series[key]
+          next.previous[alias] = next.previous[key]
         }
         let samples = next
         let claude = ClaudeStatus.latest()
@@ -674,7 +694,10 @@ private struct DashboardView: View {
     .sheet(isPresented: $showingAISetup) { AISetupGuide() }
     .alert("Clear all machine history?", isPresented: $model.confirmWipe) {
       Button("Cancel", role: .cancel) {}
-      Button("Clear history", role: .destructive) { model.load(clear: true) }
+      Button("Clear history", role: .destructive) {
+        ReportWindow.clear()
+        model.load(clear: true)
+      }
     } message: {
       Text(
         "All saved measurements in this profile will be deleted. This can’t be undone. New readings will continue to be recorded."
@@ -741,6 +764,10 @@ private struct DashboardView: View {
       }.labelStyle(.iconOnly).help("Refresh history").keyboardShortcut("r").disabled(
         model.pending)
       Menu {
+        Button("Hardware report…") {
+          ReportWindow.show(model.chart, selection: model.meters.visible)
+        }.disabled(model.pending || model.chart.sampleCount == 0 || model.failure != nil)
+        Divider()
         Button("Quick start", action: model.reopenQuickStart)
         Button("Privacy guide") {
           if let url = Bundle.main.url(forResource: "PRIVACY", withExtension: "md") {
@@ -948,19 +975,68 @@ private struct TrendView: View {
   private var tint: Color { Color(nsColor: metric.color) }
   let readingCount: String
   let minutes: Int
+  let selectedCount: Int
+  let prior: History.Baseline?
+  let previousEnd: Int?
 
   init(metric: Widget, chart: History.Chart) {
     self.metric = metric
     hours = chart.hours
+    prior = chart.previous[metric.route]
+    previousEnd = chart.previousEnd
     minutes = chart.minutes
     let series = chart.series[metric.route] ?? History.Series()
     data = series.points
+    selectedCount = series.count
     minimum = series.minimum
     maximum = series.maximum
     mean = series.mean
     readingCount = series.count == 1 ? "1 reading" : "\(series.count.formatted()) readings"
     historical = chart.through != nil
-    end = chart.through.map(Double.init) ?? max(Date.now.timeIntervalSince1970, data.last?.time ?? 0)
+    end = (chart.through ?? chart.windowEnd).map(Double.init) ?? max(Date.now.timeIntervalSince1970, data.last?.time ?? 0)
+  }
+
+  private var periodName: String {
+    switch hours {
+    case 1: return "previous hour"
+    case 24: return "previous 24 hours"
+    case 168: return "previous 7 days"
+    default: return "previous 30 days"
+    }
+  }
+
+  var comparison: String {
+    guard let prior else { return "No \(metric.historyTitle) readings in the \(periodName)." }
+    guard selectedCount >= 2 && prior.count >= 2 else {
+      return "Mean comparison needs at least two readings in each period."
+    }
+    let delta = mean - prior.mean
+    let absolute = abs(delta)
+    let change: String
+    if !delta.isFinite || metric.display(absolute) == metric.display(0) {
+      change = delta.isFinite ? "No change at this precision" : "Change unavailable"
+    } else {
+      let amount: String
+      switch metric {
+      case .cpu, .gpu, .battery:
+        let points = String(format: "%.1f", absolute)
+        amount = points + (points == "1.0" ? " percentage point" : " percentage points")
+      default:
+        amount = metric.display(absolute)
+      }
+      change = "Mean \(delta > 0 ? "up" : "down") \(amount)"
+    }
+    return "\(change) · \(metric.display(prior.mean)) mean in the \(periodName)"
+  }
+
+  var comparisonDetail: String {
+    guard let prior, let previousEnd else { return "" }
+    let first = Date(timeIntervalSince1970: Double(previousEnd - hours * 3600 + 1))
+    let last = Date(timeIntervalSince1970: Double(previousEnd))
+    let dates = first.formatted(date: .abbreviated, time: .shortened) + " – "
+      + last.formatted(date: .abbreviated, time: .shortened)
+    let count = prior.count == 1 ? "1 reading" : "\(prior.count.formatted()) readings"
+    return "Selected period · \(readingCount). \(dates) · \(count). Gaps excluded."
   }
 
   // Use one description for hover, keyboard inspection and VoiceOver.
@@ -1009,6 +1085,17 @@ private struct TrendView: View {
         }.frame(maxWidth: .infinity, minHeight: 176)
       } else {
         graph(data)
+        if previousEnd != nil {
+          VStack(alignment: .leading, spacing: 4) {
+            Text(comparison).font(.callout).fontWeight(.medium)
+            if prior != nil { Text(comparisonDetail).font(.caption).foregroundStyle(.secondary) }
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .fixedSize(horizontal: false, vertical: true)
+          .accessibilityElement(children: .ignore)
+          .accessibilityLabel("\(metric.historyTitle) mean comparison")
+          .accessibilityValue(comparison + (comparisonDetail.isEmpty ? "" : ". " + comparisonDetail))
+        }
       }
     }.panelStyle()
   }

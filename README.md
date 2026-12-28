@@ -4,6 +4,9 @@ Watch CPU, memory, storage, graphics, network and battery from your Mac’s menu
 
 **[Download Ops Local for Mac](https://github.com/agkingg16/ops-local/releases/download/v0.6.0/Ops-Local-0.6.0-arm64.zip)** · Apple silicon · macOS 14 or newer · [MIT](LICENSE)
 
+**0.7.0 preview** · The published download above is 0.6.0. Build this source
+to try period comparisons, hardware reports and battery estimates.
+
 ## Install the Mac app
 
 1. Download **Ops-Local-0.6.0-arm64.zip** above, or find it in [Releases](https://github.com/agkingg16/ops-local/releases).
@@ -79,6 +82,29 @@ plotted average. Empty intervals indicate missing samples.
 Use the arrows above the graph to visit earlier or later periods with saved
 readings. The dates stay fixed as new samples arrive. Choose **Back to now**
 to resume following the latest readings.
+
+### Compare periods and save a report
+
+The chart compares the selected metric with the immediately preceding
+period of the same length. For example, a 24-hour chart compares its mean
+with the prior 24 hours. Each period needs at least two readings for that
+metric. Gaps are excluded. Check both reading counts, especially if the Mac
+was asleep. The comparison never skips back to an older populated period.
+
+Choose **History options (…) → Hardware report** to see a snapshot of the
+current chart period. The selected menu meters are checked by default.
+Choose any metrics and click **Save CSV**. Each row shows the measurement
+unit, count, low, mean and peak. A missing reading exports as a blank cell.
+The time bounds in the file use UTC. Open the report again to refresh it.
+
+On a Mac with a built-in battery, click the battery meter for the current
+power source and charging state. Where macOS provides an estimate, the
+meter distinguishes time remaining from time to full. Choose **Meter
+readings → Battery → Time estimate when available** to use that estimate
+in the menu bar. When no estimate is available it falls back to the charge
+percentage. This choice is saved per profile.
+
+### Reuse a question
 
 In **Ask AI → Shortcuts**, try an example or write your own question in the
 editor and open Shortcuts to name and save it. You can keep 20 questions per
@@ -156,7 +182,7 @@ without a Git checkout or a build. Obtain the verifier and the archive's
 SHA-256 sidecar through a trusted channel.
 
 ```sh
-python3 -B scripts/verify-preview.py Ops-Local-0.6.0-arm64-local.zip Ops-Local-0.6.0-arm64-local.zip.sha256
+python3 -B scripts/verify-preview.py Ops-Local-0.7.0-arm64-local.zip Ops-Local-0.7.0-arm64-local.zip.sha256
 ```
 
 It checks the archive entries and signatures before running the packaged

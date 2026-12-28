@@ -184,23 +184,75 @@ private func memory(_ row: inout Fields) {
     row["swap_total"] = Double(swap.xsu_total) / mib
   }
 }
+// macOS publishes both time keys even when only one applies. Resolve the
+// direction first. Never infer it from capacity or a nonzero time alone.
+struct BatteryReading {
+  enum Source: String { case adapter = "Power adapter", battery = "Battery" }
+  enum Direction: String { case remaining = "Time remaining", full = "Time to full" }
+  let source: Source?
+  let charging: Bool?
+  let percent: Double?
+  let direction: Direction?
+  let minutes: Int?
+  let calculating: Bool
+
+  init?(_ attributes: Fields) {
+    func flag(_ key: String) -> Bool? {
+      guard let value = attributes[key] as? NSNumber,
+        CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+      return value.boolValue
+    }
+    func integer(_ key: String) -> Int? {
+      guard let value = attributes[key] as? NSNumber,
+        CFGetTypeID(value) == CFNumberGetTypeID(),
+        let exact = Int32(exactly: value.doubleValue) else { return nil }
+      return Int(exact)
+    }
+    guard attributes[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+      flag(kIOPSIsPresentKey) == true else { return nil }
+    if let current = integer(kIOPSCurrentCapacityKey), let maximum = integer(kIOPSMaxCapacityKey),
+      maximum > 0, (0...maximum).contains(current) {
+      percent = 100 * Double(current) / Double(maximum)
+    } else {
+      percent = nil
+    }
+    switch attributes[kIOPSPowerSourceStateKey] as? String {
+    case kIOPSBatteryPowerValue: source = .battery
+    case kIOPSACPowerValue: source = .adapter
+    default: source = nil
+    }
+    let chargingFlag = flag(kIOPSIsChargingKey)
+    // A transition can briefly report an inconsistent pair. Show neither a
+    // contradictory charging label nor the old time-to-full estimate.
+    charging = source == .battery && chargingFlag == true ? nil : chargingFlag
+    let duration: Int?
+    switch (source, charging) {
+    case (.battery, false):
+      direction = .remaining
+      duration = integer(kIOPSTimeToEmptyKey)
+    case (.adapter, true):
+      direction = .full
+      duration = integer(kIOPSTimeToFullChargeKey)
+    default:
+      direction = nil
+      duration = nil
+    }
+    calculating = duration == -1
+    minutes = duration.flatMap { $0 >= 0 ? $0 : nil }
+  }
+}
+
 private func power(_ row: inout Fields) {
   guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
     let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef]
   else { return }
   for ref in sources {
-    guard let ps = IOPSGetPowerSourceDescription(info, ref)?.takeUnretainedValue() as? Fields,
-      ps[kIOPSTypeKey] as? String == kIOPSInternalBatteryType
-    else { continue }
-    if let now = ps[kIOPSCurrentCapacityKey] as? NSNumber,
-      let max = ps[kIOPSMaxCapacityKey] as? NSNumber, max.doubleValue > 0
-    {
-      row["battery"] = now.doubleValue / max.doubleValue * 100
-    }
-    if let state = ps[kIOPSPowerSourceStateKey] as? String {
-      row["plugged"] = state == kIOPSACPowerValue
-    }
-    row["charging"] = ps[kIOPSIsChargingKey]
+    guard let fields = IOPSGetPowerSourceDescription(info, ref)?.takeUnretainedValue() as? Fields,
+      let reading = BatteryReading(fields) else { continue }
+    // Only the numeric percentage belongs to the saved history.
+    row["battery"] = reading.percent
+    row["power"] = reading
+    return
   }
 }
 

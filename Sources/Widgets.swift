@@ -1,5 +1,34 @@
 import AppKit
 
+private extension BatteryReading {
+  var estimate: (String, String) {
+    guard let direction else {
+      return ("Battery estimate", source == .adapter && charging == false ? "Not charging" : "—")
+    }
+    guard let minutes else { return (direction.rawValue, calculating ? "Calculating" : "—") }
+    let wholeHours = minutes / 60
+    let remainder = minutes % 60
+    let text: String
+    if wholeHours >= 1_000 { text = "999h+" }
+    else if wholeHours == 0 { text = "\(minutes)m" }
+    else if remainder == 0 { text = "\(wholeHours)h" }
+    else { text = "\(wholeHours)h \(remainder)m" }
+    return (direction.rawValue, text)
+  }
+
+  var summary: String {
+    var parts = [String]()
+    if let source { parts.append(source == .battery ? "On battery" : source.rawValue) }
+    if charging == true { parts.append("Charging") }
+    if direction != nil || (source == .adapter && charging == false) {
+      let (title, value) = estimate
+      if direction == nil { parts.append(value) }
+      else { parts.append(title + " " + (value == "—" ? "unavailable" : value)) }
+    }
+    return parts.joined(separator: " · ")
+  }
+}
+
 enum Widget: Int, CaseIterable {
   case cpu, ram, ssd, gpu, network, battery, temperature, fans
   private var spec: (label: String, title: String, symbol: String, field: String, color: NSColor) {
@@ -38,6 +67,7 @@ enum Widget: Int, CaseIterable {
   }
   var displayOption: (key: String, standard: String, alternate: String)? {
     switch self {
+    case .battery: return ("batteryTime", "Charge level", "Time estimate when available")
     case .ram: return ("ramCapacity", "Percent in use", "GiB in use")
     case .ssd: return ("ssdCapacity", "Percent used", "Available space")
     case .temperature: return ("fahrenheit", "Celsius", "Fahrenheit")
@@ -47,6 +77,18 @@ enum Widget: Int, CaseIterable {
   }
 
   func menuReading(_ data: Fields, alternate: Bool) -> MenuReading {
+    if self == .battery {
+      let power = data["power"] as? BatteryReading
+      let level = mini(data)
+      let description = [spoken(level), power?.summary ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+      if alternate, let power, let direction = power.direction, power.minutes != nil {
+        let value = power.estimate.1
+        return MenuReading(label: direction == .full ? "To full" : "Time left",
+          value: value, spoken: description)
+      }
+      // Fall back to the percentage when idle, calculating or unavailable.
+      return MenuReading(label: miniLabel, value: level, spoken: description)
+    }
     if alternate && self == .temperature {
       guard let celsius = number(data, route) else {
         return MenuReading(label: "CPU °F", value: "—", spoken: "CPU temperature unavailable")
@@ -173,8 +215,9 @@ enum Widget: Int, CaseIterable {
         ]
       )
     case .battery:
-      let state = (data["plugged"] as? Bool).map { $0 ? "Power adapter" : "Battery" } ?? "—"
-      let charge = (data["charging"] as? Bool).map { $0 ? "Yes" : "No" } ?? "—"
+      let power = data["power"] as? BatteryReading
+      let state = power?.source?.rawValue ?? "—"
+      let charge = power?.charging.map { $0 ? "Yes" : "No" } ?? "—"
       let uptime =
         number(data, "uptime").map { String(format: "%dh %dm", Int($0) / 3600, Int($0 / 60) % 60) }
         ?? "—"
@@ -182,6 +225,7 @@ enum Widget: Int, CaseIterable {
         value("battery", "%.0f%%"), "Charge level",
         [
           ("Power source", state), ("Charging", charge),
+          power?.estimate ?? ("Battery estimate", "—"),
           ("Battery temperature", value("battery_temp_c", degrees)), ("Uptime", uptime),
           ("Estimated capacity", value("battery_health_pct", percent)),
           ("Cycle count", value("battery_cycle_count", "%.0f")),
@@ -228,7 +272,8 @@ struct MenuReading {
 
 func miniImage(_ widget: Widget, _ text: String, label: String? = nil) -> NSImage {
   let capacity = (widget == .ram || widget == .ssd) && (label ?? widget.miniLabel) != widget.miniLabel
-  let width: CGFloat = widget == .network ? 72 : capacity ? 63 : (widget == .temperature ? 39 : 37)
+  let duration = widget == .battery && (label ?? widget.miniLabel) != widget.miniLabel
+  let width: CGFloat = widget == .network ? 72 : duration ? 76 : capacity ? 63 : (widget == .temperature ? 39 : 37)
   let image = NSImage(size: NSSize(width: width, height: 22), flipped: true) { rect in
     drawText(
       label ?? widget.miniLabel, .systemFont(ofSize: 9, weight: .semibold), .black,

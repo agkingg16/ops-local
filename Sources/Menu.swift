@@ -1,6 +1,9 @@
 import AppKit
 import Combine
 import ServiceManagement
+#if OPS_TEST
+  import IOKit.ps
+#endif
 
 // Widget IDs are stable across app updates.
 // A malformed, empty, or future configuration must not hide the entire menu.
@@ -516,15 +519,25 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
       let test: Fields = [
         "at": Int(Date().timeIntervalSince1970),
         "cpu": 34.2, "ram": 32.0, "ram_pct": 50.0, "disk_used": 75.0, "free": 512.0,
-        "battery": 100, "plugged": true, "charging": false, "battery_health_pct": 97.2,
+        "battery": 80, "battery_health_pct": 97.2,
+        "power": BatteryReading([
+          kIOPSTypeKey: kIOPSInternalBatteryType, kIOPSIsPresentKey: true,
+          kIOPSCurrentCapacityKey: 80, kIOPSMaxCapacityKey: 100,
+          kIOPSPowerSourceStateKey: kIOPSBatteryPowerValue,
+          kIOPSIsChargingKey: false, kIOPSTimeToEmptyKey: 197,
+        ])!,
         "battery_cycle_count": 30,
         "download": 1023.9, "upload": 1.04, "fan_count": 2, "fan1_rpm": 1270, "fan2_rpm": 1288,
         "cpu_temp_c": 92,
-        "history": [[1, 34.2, 32, 512, 10, 50, 100, 61, 1240] as [Any]],
+        "history": [[1, 34.2, 32, 512, 10, 50, 80, 61, 1240] as [Any]],
       ]
       update(test)
       let choices = readingChoices()
-      precondition(choices.items.filter { $0.state == .on }.count == 4)
+      precondition(choices.items.filter { $0.state == .on }.count == 5)
+      let estimate = Widget.battery.menuReading(test, alternate: true)
+      precondition(estimate.label == "Time left" && estimate.value == "3h 17m")
+      precondition(estimate.spoken.contains("80%") && estimate.spoken.contains("Time remaining 3h 17m"))
+      precondition(miniImage(.battery, estimate.value, label: estimate.label).size.width >= 60)
       for widget in Widget.allCases {
         tabs.selectedSegment = widget.rawValue
         refreshPanel()
@@ -545,9 +558,9 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
       }
       tabs.selectedSegment = Widget.network.rawValue
       samples["history"] = [
-        [100, 34, 32, 512, 10, 50, 100, 61, 1240, 2, 55, 1288] as [Any],
-        [102, 34, 32, 512, 10, NSNull(), 100, 61, 1240, 3, 56, 1288] as [Any],
-        [104, 35, 33, 512, 11, 51, 100, 62, 1241, 4, 57, 1289] as [Any],
+        [100, 34, 32, 512, 10, 50, 80, 61, 1240, 2, 55, 1288] as [Any],
+        [102, 34, 32, 512, 10, NSNull(), 80, 61, 1240, 3, 56, 1288] as [Any],
+        [104, 35, 33, 512, 11, 51, 80, 62, 1241, 4, 57, 1289] as [Any],
       ]
       refreshPanel()
       detail.inspect(step: -1)

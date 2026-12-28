@@ -36,6 +36,15 @@ These files use local user permissions without separate app-level encryption.
 System backups may retain copies. macOS also manages preferences such as
 window placement and the optional login item.
 
+## Hardware reports
+
+The app only writes a CSV when you choose **Save CSV** and a destination.
+It contains the selected metrics, their units and summary values, sample
+counts and the period boundaries in UTC. It excludes process names, profile
+names, account details, prompts and paths. Exported files stay where you
+save them, including in synced folders. Clearing history leaves those files
+in place. Battery time estimates and power source are live readings only.
+
 ## Optional AI features
 
 - **Check usage** starts the selected or detected Codex or Antigravity CLI.

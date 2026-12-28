@@ -138,6 +138,11 @@ final class History: @unchecked Sendable {
     }
   }
 
+  struct Baseline {
+    let mean: Double
+    let count: Int
+  }
+
   // Aggregate off the main thread. A thirty-day window has up to 43,201
   // rows but only 1,441 plotted points per metric. The latest sample and
   // summary statistics always come from individual observations.
@@ -146,6 +151,12 @@ final class History: @unchecked Sendable {
     // Frozen windows end at a specific second. The latest window follows the clock.
     var through: Int?
     var earlierEnd: Int?
+    // Navigation skips empty pages. Comparison must always use the adjacent
+    // interval, including when it is empty or a particular sensor is missing.
+    var windowEnd: Int?
+    var windowStart: Int? { windowEnd.map { $0 - hours * 3600 + (through == nil ? 0 : 1) } }
+    var previousEnd: Int? { windowStart.map { $0 - 1 } }
+    var previous: [String: Baseline] = [:]
     var latest: Fields?
     var sampleCount = 0
     var series: [String: Series] = [:]
@@ -167,6 +178,9 @@ final class History: @unchecked Sendable {
     var chart = Chart(hours: hours, through: through)
     try eachRow(hours: hours, keys: keys, through: through, onEarlier: { earlier in
       chart.earlierEnd = earlier
+    }, onBaseline: { end, baseline in
+      chart.windowEnd = end
+      chart.previous = baseline
     }) { row, at in
       chart.append(row, at: at)
     }
@@ -182,7 +196,9 @@ final class History: @unchecked Sendable {
   }
 
   private func eachRow(hours: Int, keys: [String]?, through: Int? = nil,
-                       onEarlier: ((Int) -> Void)? = nil, visit: (Fields, Int) -> Void) throws {
+                       onEarlier: ((Int) -> Void)? = nil,
+                       onBaseline: ((Int, [String: Baseline]) -> Void)? = nil,
+                       visit: (Fields, Int) -> Void) throws {
     guard (1...720).contains(hours) else { throw Failure.invalidRange }
     let selected = Self.metrics.filter { keys?.contains($0) ?? true }
     let columns = (["at"] + selected).map(Self.quoted).joined(separator: ",")
@@ -217,6 +233,37 @@ final class History: @unchecked Sendable {
           default: throw Failure.storage
           }
         }
+      }
+      if let onBaseline {
+        var baseline: [String: Baseline] = [:]
+        if !selected.isEmpty && start > 0 {
+          // Keep comparison memory bounded, even for 30-day views. Each
+          // column uses its own non-null samples, never a count of all rows.
+          let aggregates = selected.map { name in
+            let field = Self.quoted(name)
+            return "count(\(field)), avg(\(field))"
+          }.joined(separator: ",")
+          try statement("""
+            SELECT \(aggregates) FROM samples
+            WHERE minute BETWEEN ? AND ? AND "at" >= ? AND "at" < ?
+            """, db) { stmt in
+            let lower = max(0, start - span)
+            sqlite3_bind_int64(stmt, 1, Int64(lower / 60))
+            sqlite3_bind_int64(stmt, 2, Int64((start - 1) / 60))
+            sqlite3_bind_int64(stmt, 3, Int64(lower))
+            sqlite3_bind_int64(stmt, 4, Int64(start))
+            guard sqlite3_step(stmt) == SQLITE_ROW else { throw Failure.storage }
+            for (i, key) in selected.enumerated() {
+              let index = Int32(i * 2)
+              let count = Int(sqlite3_column_int64(stmt, index))
+              let mean = sqlite3_column_double(stmt, index + 1)
+              if count > 0, sqlite3_column_type(stmt, index + 1) != SQLITE_NULL, mean.isFinite {
+                baseline[key] = Baseline(mean: mean, count: count)
+              }
+            }
+          }
+        }
+        onBaseline(end, baseline)
       }
       try statement(query, db) { stmt in
         sqlite3_bind_int64(stmt, 1, Int64(start / 60))
