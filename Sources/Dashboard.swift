@@ -2,6 +2,22 @@ import AppKit
 import Combine
 import SwiftUI
 
+// Keep tab shortcuts scoped to this window, including when Home search has focus.
+private final class DashboardWindow: NSWindow {
+  weak var dashboard: DashboardModel?
+
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+    if modifiers == .command, attachedSheet == nil, let dashboard,
+       let key = event.charactersIgnoringModifiers, key == "1" || key == "2" {
+      dashboard.home = key == "1"
+      dashboard.scrollRequests.send(.quickStart)
+      return true
+    }
+    return super.performKeyEquivalent(with: event)
+  }
+}
+
 // The menu opens one reusable window. Its only automatic reads are local SQLite samples.
 enum Dashboard {
   @MainActor private static var window: NSWindow?
@@ -41,12 +57,13 @@ enum Dashboard {
       let tiles = DashboardPreferences.shared.layout.tiles
       let requested = Widget(rawValue: id) ?? .cpu
       model.metric = tiles.contains(requested) ? requested : (tiles.first ?? .cpu)
-      model.goToLatest()
+      if !home { model.goToLatest() }
       if window == nil {
-        let panel = NSWindow(
+        let panel = DashboardWindow(
           contentRect: NSRect(x: 0, y: 0, width: 930, height: 780),
           styleMask: [.titled, .closable, .miniaturizable, .resizable],
           backing: .buffered, defer: false)
+        panel.dashboard = model
         panel.title = profileName.map { "Ops Local · Profile \($0)" } ?? "Ops Local"
         panel.isReleasedWhenClosed = false
         panel.contentMinSize = NSSize(width: 680, height: 510)
@@ -56,11 +73,12 @@ enum Dashboard {
         window = panel
       }
       NSApp.activate(ignoringOtherApps: true)
+      if window?.isMiniaturized == true { window?.deminiaturize(nil) }
       window?.makeKeyAndOrderFront(nil)
       // The first host CPU and network readings need two counter samples.
       // Re-read the initial row once instead of showing a blank chart for a minute.
       DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-        guard window?.isVisible == true, !model.confirmWipe, model.chart.sampleCount <= 1 else { return }
+        guard !model.home, window?.isVisible == true, !model.confirmWipe, model.chart.sampleCount <= 1 else { return }
         model.load()
       }
     }
@@ -86,6 +104,13 @@ enum Dashboard {
       let meters = MeterSelection(directory: profile)
       let history = History(directory: profile)
       let model = DashboardModel(onboardingProfile: profile, meters: meters, history: history)
+      let retryProfile = profile.appendingPathComponent("retry")
+      let retry = DashboardModel(onboardingProfile: retryProfile, meters: meters, history: history)
+      retry.finishQuickStart()
+      precondition(!retry.setupCompleted && retry.setupSaveFailed)
+      try files.createDirectory(at: retryProfile, withIntermediateDirectories: false)
+      retry.finishQuickStart()
+      precondition(retry.setupCompleted && !retry.setupSaveFailed && !Onboarding.needsQuickStart(profile: retryProfile))
       model.hours = 720
       model.saveRange()
       precondition(!model.rangeSaveFailed && history.preferredHours() == 720)
@@ -150,9 +175,10 @@ enum Dashboard {
       precondition(SampleState.status(row, meter: .cpu, now: now - 60) == .invalidClock)
 
       let view = NSHostingView(rootView: DashboardView(model: model))
-      let window = NSWindow(
+      let window = DashboardWindow(
         contentRect: NSRect(x: 0, y: 0, width: 680, height: 510),
         styleMask: [.titled], backing: .buffered, defer: false)
+      window.dashboard = model
       window.contentView = view
 
       func scrollView(in view: NSView) -> NSScrollView? {
@@ -181,6 +207,17 @@ enum Dashboard {
       precondition(!model.setupCompleted && !Onboarding.value(Onboarding.completed, profile: profile))
       model.finishQuickStart()
       precondition(model.setupCompleted && Onboarding.value(Onboarding.completed, profile: profile))
+      func command(_ key: String, modifiers: NSEvent.ModifierFlags = .command) -> Bool {
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+          context: nil, characters: key, charactersIgnoringModifiers: key,
+          isARepeat: false, keyCode: key == "1" ? 18 : 19)!
+        return window.performKeyEquivalent(with: event)
+      }
+      precondition(command("1") && model.home)
+      _ = command("2", modifiers: [.command, .option])
+      precondition(model.home)
+      precondition(command("2") && !model.home)
       print("Dashboard reopened Quick Start from AI options and saved completion only on Done")
 
       let reference = 1_800_000_000
@@ -213,6 +250,36 @@ enum Dashboard {
       waitForPage(nil, 10)
       precondition(pages.pageEnds.isEmpty && anchor.preferredHours() == 1)
       print("Dashboard skipped empty periods, retained inspection on refresh and returned to now.")
+      pages.refreshRetention()
+      wait(for: { !pages.retentionBusy }, "Could not read retention")
+      precondition(pages.retentionDays == 0 && !pages.retentionPaused)
+      pages.applyRetention(7)
+      precondition(!pages.retentionBusy && pages.retentionDays == 0)
+      pages.applyRetention(90)
+      wait(for: { !pages.retentionBusy }, "Could not save retention")
+      precondition(pages.retentionDays == 90 && !pages.retentionSaveFailed)
+      pages.load(clear: true)
+      wait(for: { !pages.pending }, "Could not clear history")
+      precondition(pages.failure == nil && pages.chart.sampleCount == 0)
+      let restoredPolicy = DashboardModel(onboardingProfile: profile, meters: meters,
+        history: History(directory: profile, clock: { reference - 600 }))
+      restoredPolicy.refreshRetention()
+      wait(for: { !restoredPolicy.retentionBusy }, "Could not restore retention")
+      precondition(restoredPolicy.retentionDays == 90)
+      precondition(restoredPolicy.retentionPaused)
+      restoredPolicy.applyRetention(90)
+      wait(for: { !restoredPolicy.retentionBusy }, "Could not resume retention")
+      precondition(restoredPolicy.retentionDays == 90 && !restoredPolicy.retentionPaused)
+      restoredPolicy.applyRetention(0)
+      wait(for: { !restoredPolicy.retentionBusy }, "Could not disable retention")
+      precondition(restoredPolicy.retentionDays == 0 && !restoredPolicy.retentionSaveFailed)
+      let file = profile.appendingPathComponent("not-a-directory")
+      try Data().write(to: file)
+      let blocked = DashboardModel(onboardingProfile: profile, meters: meters, history: History(directory: file))
+      blocked.applyRetention(30)
+      wait(for: { !blocked.retentionBusy }, "Could not verify failed retention update")
+      precondition(blocked.retentionDays == nil && blocked.retentionSaveFailed)
+      print("Dashboard verified retention choices, persistence after a wipe and return to unlimited history.")
     }
 
     @MainActor private static func testUsageFixture() throws {
@@ -385,6 +452,10 @@ private enum DashboardSection: Hashable {
   @Published var hours: Int
   @Published var pending = false
   @Published var confirmWipe = false
+  @Published private(set) var retentionDays: Int?
+  @Published private(set) var retentionPaused = false
+  @Published private(set) var retentionBusy = false
+  @Published var retentionSaveFailed = false
   @Published var claude: CodexUsage?
   @Published var gemini: CodexUsage?
   @Published var geminiError: String?
@@ -394,6 +465,7 @@ private enum DashboardSection: Hashable {
   @Published var usage: CodexUsage?
   @Published var codexError: String?
   @Published private(set) var setupCompleted: Bool
+  @Published private(set) var setupSaveFailed = false
   let scrollRequests = PassthroughSubject<DashboardSection, Never>()
   private let dbQueue = DispatchQueue(label: "local.opslocal.history", qos: .userInitiated)
   private let onboardingProfile: URL?
@@ -427,9 +499,41 @@ private enum DashboardSection: Hashable {
     do {
       try Onboarding.set(completed, for: Onboarding.completed, profile: onboardingProfile)
       setupCompleted = completed
+      setupSaveFailed = false
     } catch {
-      NSSound.beep()
+      setupSaveFailed = true
       fputs("Could not save Quick Start settings\n", stderr)
+    }
+  }
+
+  func refreshRetention() { updateRetention(applying: nil) }
+
+  func applyRetention(_ days: Int) {
+    guard History.retentionOptions.contains(days),
+          retentionDays != days || retentionPaused else { return }
+    updateRetention(applying: days)
+  }
+
+  private func updateRetention(applying days: Int?) {
+    guard !retentionBusy else { return }
+    retentionBusy = true
+    dbQueue.async { [history] in
+      let failed: Bool
+      do {
+        if let days { try history.setRetention(days: days) }
+        failed = false
+      } catch {
+        failed = true
+      }
+      // Read back after failed saves too. Unknown must never appear unlimited.
+      let current = try? history.retentionDays()
+      let paused = current == 0 ? false : try? history.retentionPaused()
+      DispatchQueue.main.async {
+        self.retentionDays = paused == nil ? nil : current
+        self.retentionPaused = paused == true && (current ?? 0) > 0
+        self.retentionBusy = false
+        if let days { self.retentionSaveFailed = failed || self.retentionDays != days }
+      }
     }
   }
 
@@ -496,7 +600,7 @@ private enum DashboardSection: Hashable {
 
   func checkGemini(approved: ApprovedTool? = nil) {
     let collector = BackgroundCollection.shared
-    guard !checkingGemini, let token = collector.begin(.gemini) else { return }
+    guard !checkingGemini, let token = collector.begin(.gemini, canonical: approved?.canonical) else { return }
     geminiError = nil
     gemini = nil
     guard let command = approved?.file ?? Connections.shared.executable(.agy) else {
@@ -506,7 +610,8 @@ private enum DashboardSection: Hashable {
     }
     checkingGemini = true
     let selection = Connections.shared.selection(.agy)
-    GeminiStatus.read(executable: command, explicitSelection: approved?.explicitSelection ?? (selection != nil)) { [weak self] result in
+    GeminiStatus.read(executable: command, explicitSelection: approved?.explicitSelection ?? (selection != nil),
+                     permit: token) { [weak self] result in
       self?.checkingGemini = false
       guard selection == Connections.shared.selection(.agy),
             approved.map({ command.resolvingSymlinksInPath().path == $0.canonical }) ?? true else {
@@ -526,7 +631,7 @@ private enum DashboardSection: Hashable {
 
   func checkCodex(approved: ApprovedTool? = nil) {
     let collector = BackgroundCollection.shared
-    guard !checking, let token = collector.begin(.codex) else { return }
+    guard !checking, let token = collector.begin(.codex, canonical: approved?.canonical) else { return }
     codexError = nil
     usage = nil
     guard let command = approved?.file ?? Connections.shared.executable(.codex) else {
@@ -536,7 +641,8 @@ private enum DashboardSection: Hashable {
     }
     checking = true
     let selection = Connections.shared.selection(.codex)
-    CodexConnector.read(executable: command, explicitSelection: approved?.explicitSelection ?? (selection != nil)) { [weak self] result in
+    CodexConnector.read(executable: command, explicitSelection: approved?.explicitSelection ?? (selection != nil),
+                     permit: token) { [weak self] result in
       self?.checking = false
       guard selection == Connections.shared.selection(.codex),
             approved.map({ command.resolvingSymlinksInPath().path == $0.canonical }) ?? true else {
@@ -617,6 +723,16 @@ private struct DashboardView: View {
   @ObservedObject var model: DashboardModel
   @ObservedObject private var connections = Connections.shared
   @State private var showingAISetup = false
+  @State private var privacyGuideUnavailable = false
+  @State private var proposedRetention: Int?
+
+  private func openPrivacyGuide() {
+    guard let url = Bundle.main.url(forResource: "PRIVACY", withExtension: "md"),
+          NSWorkspace.shared.open(url) else {
+      privacyGuideUnavailable = true
+      return
+    }
+  }
   @ObservedObject private var preferences = DashboardPreferences.shared
   @ObservedObject private var diagnostics = Diagnostics.shared
   private var layout: DashboardLayout { preferences.layout }
@@ -631,34 +747,46 @@ private struct DashboardView: View {
         VStack(alignment: .leading, spacing: 16) {
           Color.clear.frame(height: 0).id(DashboardSection.quickStart)
             .accessibilityHidden(true)
+          if model.setupSaveFailed {
+            Label("Couldn’t save Quick Start settings. Check profile access and try again.",
+              systemImage: "exclamationmark.triangle")
+              .foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
+          }
           if !model.setupCompleted {
             VStack(alignment: .leading, spacing: 9) {
               HStack {
                 Label("Welcome to Ops Local", systemImage: "macbook").font(.headline)
+                  .accessibilityAddTraits(.isHeader)
                 Spacer()
                 Button("Done", action: model.finishQuickStart)
+                  .accessibilityLabel("Finish Quick Start")
+                  .help("Reopen Quick Start from the options menu")
               }
-              Text("Monitoring works offline. This profile keeps numeric history until you clear it. AI is optional.")
+              Text("Hardware monitoring works offline and continues when you close this window. Choose how long to keep local hardware history in the options menu (…). AI is optional.")
                 .fixedSize(horizontal: false, vertical: true)
               DisclosureGroup("Choose menu bar meters") {
                 MeterPicker(meters: model.meters).padding(.top, 5)
               }
-              Text("Click a meter to inspect it. Right-click to change your choices or quit Ops Local.")
+              Text("Use ⌘1 for Home and ⌘2 for This Mac. Right-click a menu bar meter for settings or to quit.")
                 .font(.callout).foregroundStyle(.secondary)
               HStack {
                 Button("Show AI options") {
                   if !layout.showAI { preferences.change { $0.showAI = true } }
                   DispatchQueue.main.async { model.showAIOptions() }
                 }
-                Button("Read privacy guide") {
-                  if let url = Bundle.main.url(forResource: "PRIVACY", withExtension: "md") {
-                    NSWorkspace.shared.open(url)
-                  }
-                }
+                Button("Read privacy guide", action: openPrivacyGuide)
               }
             }.panelStyle()
           }
           workspaceBar
+          if model.retentionPaused, let days = model.retentionDays {
+            VStack(alignment: .leading, spacing: 6) {
+              Label("Automatic deletion is paused. Check your Mac’s date and time before resuming.",
+                systemImage: "clock.badge.exclamationmark")
+              Button("Review \(days)-day retention…") { proposedRetention = days }
+                .disabled(model.retentionBusy)
+            }
+          }
           if diagnostics.writeFailed {
             Label("History isn’t saving. Live meters continue. Open Diagnostics for details.",
               systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
@@ -701,7 +829,7 @@ private struct DashboardView: View {
               Text("Waiting for the first local sample")
             }
             Spacer()
-            Label("Local history · No automatic expiry", systemImage: "internaldrive")
+            retentionMenu
           }
           .font(.callout).foregroundStyle(.secondary)
           if model.rangeSaveFailed {
@@ -758,12 +886,44 @@ private struct DashboardView: View {
     .safeAreaInset(edge: .top, spacing: 0) {
       header.background(Color(nsColor: .windowBackgroundColor))
     }
+    .onChange(of: model.home) { _, home in if !home { model.goToLatest() } }
     .onChange(of: layout.tiles) { _, tiles in
       if !tiles.contains(model.metric) { model.metric = tiles.first ?? .cpu }
     }
     .background(Color(nsColor: .windowBackgroundColor))
     .frame(minWidth: 680, minHeight: 510)
     .sheet(isPresented: $showingAISetup) { AISetupGuide() }
+    .onAppear { model.refreshRetention() }
+    .onChange(of: activity) { _, state in
+      if state != .inactive && proposedRetention == nil { model.refreshRetention() }
+    }
+    .alert("Change hardware history retention?", isPresented: Binding(
+      get: { proposedRetention != nil }, set: { if !$0 { proposedRetention = nil } }),
+      presenting: proposedRetention) { days in
+      Button("Cancel", role: .cancel) {}
+      if days == 0 {
+        Button("Keep indefinitely") { model.applyRetention(days) }
+      } else {
+        Button("Keep \(days) days", role: .destructive) { model.applyRetention(days) }
+      }
+    } message: { days in
+      if days == 0 {
+        Text("This profile will keep hardware samples until you clear them. Previously deleted samples can’t be restored.")
+      } else {
+        Text("After each successful write of a fresh hardware reading, Ops Local permanently removes up to 1,440 samples older than \(days) days from this profile. Deletion can’t be undone. Saved reports and AI usage history are separate.")
+      }
+    }
+    .alert("Couldn’t confirm the retention change", isPresented: $model.retentionSaveFailed) {
+      Button("Check again") { model.refreshRetention() }
+      Button("Close", role: .cancel) {}
+    } message: {
+      Text("Check profile access and review the current hardware history setting in the options menu.")
+    }
+    .alert("Couldn’t open the privacy guide", isPresented: $privacyGuideUnavailable) {
+      Button("OK", role: .cancel) {}
+    } message: {
+      Text("Check that PRIVACY.md is included in this copy of Ops Local and that you have an app that opens Markdown files.")
+    }
     .alert("Clear all machine history?", isPresented: $model.confirmWipe) {
       Button("Cancel", role: .cancel) {}
       Button("Clear history", role: .destructive) {
@@ -774,12 +934,50 @@ private struct DashboardView: View {
       }
     } message: {
       Text(
-        "Saved hardware samples in this profile will be deleted. Saved reports and quota history are separate. This can’t be undone. New readings will continue."
+        "Saved hardware samples in this profile will be deleted. Saved reports and quota history are separate. This can’t be undone. New readings will continue with the same retention setting."
       )
     }
     .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { _ in
-      if activity != .inactive && !model.confirmWipe { model.load() }
+      if activity != .inactive && !model.confirmWipe && proposedRetention == nil {
+        model.refreshRetention()
+        if !model.home { model.load() }
+      }
     }
+  }
+
+  private var retentionTitle: String {
+    guard let days = model.retentionDays else {
+      return model.retentionBusy ? "Reading retention…" : "Retention unavailable"
+    }
+    if model.retentionPaused { return "Retention paused" }
+    return days == 0 ? "Keep indefinitely" : "Keep \(days) days"
+  }
+
+  private var retentionMenu: some View {
+    Menu {
+      if let current = model.retentionDays {
+        ForEach(History.retentionOptions, id: \.self) { days in
+          let selected = days == current
+          let title = days == 0 ? "Keep indefinitely" : "Keep \(days) days"
+          Button {
+            proposedRetention = days
+          } label: {
+            if selected {
+              Label(model.retentionPaused ? "Resume \(days)-day retention…" : title, systemImage: "checkmark")
+            } else {
+              Text(title + "…")
+            }
+          }.disabled(selected && !model.retentionPaused)
+        }
+      } else {
+        Button("Retry reading retention", action: model.refreshRetention)
+      }
+    } label: {
+      Label("Hardware history · \(retentionTitle)", systemImage: "internaldrive")
+    }
+    .disabled(model.retentionBusy)
+    .fixedSize()
+    .help("Choose how long to keep hardware samples in this profile")
   }
 
   private var workspaceBar: some View {
@@ -842,54 +1040,50 @@ private struct DashboardView: View {
         Text("Home").tag(true)
         Text("This Mac").tag(false)
       }.labelsHidden().pickerStyle(.segmented).frame(width: 157)
-      if model.home {
-        Spacer()
-        Button { AIWindow.show() } label: { Label("Ask AI", systemImage: "sparkles") }
-          .buttonStyle(.borderedProminent).keyboardShortcut("j")
-      } else {
+        .help("Home (⌘1) or This Mac (⌘2)")
+        .accessibilityHint("Command 1 opens Home. Command 2 opens This Mac.")
       Spacer()
-      Picker("History range", selection: $model.hours) {
-        Text("1 hour").tag(1)
-        Text("24 hours").tag(24)
-        Text("7 days").tag(168)
-        Text("30 days").tag(720)
-      }
-      .labelsHidden().pickerStyle(.segmented).frame(width: 292)
-      .onChange(of: model.hours) { _, _ in
-        model.saveRange()
-        model.goToLatest()
-      }
-      .disabled(model.pending)
-      Button {
-        AIWindow.show()
-      } label: {
-        Label("Ask AI", systemImage: "sparkles")
-      }.buttonStyle(.borderedProminent).keyboardShortcut("j")
-      Button {
-        model.load()
-      } label: {
-        Label("Refresh", systemImage: "arrow.clockwise")
-      }.labelStyle(.iconOnly).help("Refresh history").keyboardShortcut("r").disabled(
-        model.pending)
-      Menu {
-        Button("Hardware report…") {
-          ReportWindow.show(model.chart, selection: model.meters.visible)
-        }.disabled(model.pending || model.chart.sampleCount == 0 || model.failure != nil)
-        Divider()
-        Button("Software updates…") { AppUpdates.shared.show() }
-        Button("Quick start", action: model.reopenQuickStart)
-        Button("Privacy guide") {
-          if let url = Bundle.main.url(forResource: "PRIVACY", withExtension: "md") {
-            NSWorkspace.shared.open(url)
-          }
+      if !model.home {
+        Picker("History range", selection: $model.hours) {
+          Text("1 hour").tag(1)
+          Text("24 hours").tag(24)
+          Text("7 days").tag(168)
+          Text("30 days").tag(720)
         }
-        Divider()
-        Button("Clear history…", role: .destructive) { model.confirmWipe = true }
-          .disabled(model.pending)
-      } label: {
-        Label("History options", systemImage: "ellipsis.circle")
-      }.menuStyle(.borderlessButton).menuIndicator(.hidden).labelStyle(.iconOnly).fixedSize()
+        .labelsHidden().pickerStyle(.segmented).frame(width: 292)
+        .onChange(of: model.hours) { _, _ in
+          model.saveRange()
+          model.goToLatest()
+        }
+        .disabled(model.pending)
       }
+      Button { AIWindow.show() } label: { Label("Ask AI", systemImage: "sparkles") }
+        .buttonStyle(.borderedProminent).keyboardShortcut("j")
+      if !model.home {
+        Button {
+          model.load()
+        } label: {
+          Label("Refresh", systemImage: "arrow.clockwise")
+        }.labelStyle(.iconOnly).help("Refresh history").keyboardShortcut("r").disabled(
+          model.pending)
+      }
+      Menu {
+        Button("Quick start", action: model.reopenQuickStart)
+        Button("Privacy guide", action: openPrivacyGuide)
+        retentionMenu
+        Button("Software updates…") { AppUpdates.shared.show() }
+        if !model.home {
+          Divider()
+          Button("Hardware report…") {
+            ReportWindow.show(model.chart, selection: model.meters.visible)
+          }.disabled(model.pending || model.chart.sampleCount == 0 || model.failure != nil)
+          Button("Clear history…", role: .destructive) { model.confirmWipe = true }
+            .disabled(model.pending)
+        }
+      } label: {
+        Label(model.home ? "Dashboard options" : "History options", systemImage: "ellipsis.circle")
+      }.menuStyle(.borderlessButton).menuIndicator(.hidden).labelStyle(.iconOnly).fixedSize()
+        .help("Dashboard options, Quick Start and privacy")
     }
     .padding(.horizontal, 22)
     .padding(.top, 22)

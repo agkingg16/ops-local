@@ -15,18 +15,33 @@ struct UsageMetadataSummary: Sendable {
   var incomplete = 0
   var partial = false
   var updated: Date?
+  var status: String?
   var priced = 0
   var estimate: Double?
 }
 
 private enum TranscriptTool: String, CaseIterable, Codable, Identifiable, Sendable {
-  case claude = "Claude Code", codex = "Codex"
+  case claude = "Claude Code", codex = "Codex", antigravity = "Antigravity CLI"
   var id: String { rawValue }
-  var hint: String { self == .claude ? "~/.claude/projects" : "~/.codex/sessions" }
+  var hint: String {
+    switch self {
+    case .claude: return "~/.claude/projects"
+    case .codex: return "~/.codex/sessions"
+    case .antigravity: return "~/.gemini/antigravity-cli/brain"
+    }
+  }
+  var filename: String {
+    switch self {
+    case .claude: return "usage-claude.json"
+    case .codex: return "usage-codex.json"
+    case .antigravity: return "usage-antigravity.json"
+    }
+  }
   func recognizes(_ name: String) -> Bool {
     guard name.hasSuffix(".jsonl") else { return false }
     let stem = String(name.dropLast(6))
     switch self {
+    case .antigravity: return stem == "transcript" || stem == "transcript_full"
     case .claude:
       return UUID(uuidString: stem) != nil || (stem.hasPrefix("agent-") && stem.dropFirst(6).allSatisfy(\.isHexDigit) && stem.count > 6)
     case .codex:
@@ -40,13 +55,20 @@ private struct ManualRate: Codable, Equatable, Sendable {
   var valid: Bool { (0...1_000_000).contains(input) && (0...1_000_000).contains(output) }
 }
 
+private struct FolderIdentity: Codable, Equatable, Sendable {
+  let device: dev_t
+  let inode: ino_t
+  init(_ s: stat) { device = s.st_dev; inode = s.st_ino }
+}
+
 private struct TranscriptSettings: Codable, Sendable {
   var path: String?
+  var identity: FolderIdentity?
   var enabled = false
   var minutes = 15
   var rates: [String: ManualRate] = [:]
   var valid: Bool {
-    [5, 15, 60].contains(minutes) && (!enabled || path != nil) &&
+    [5, 15, 60].contains(minutes) && (path == nil) == (identity == nil) && (!enabled || path != nil) &&
     (path.map { $0.hasPrefix("/") && $0 != "/" && $0.utf8.count <= 4096 && !$0.utf8.contains(0) } ?? true) &&
     rates.count <= 128 && rates.allSatisfy { label($0.key, model: true) == $0.key && $0.value.valid }
   }
@@ -85,6 +107,33 @@ private struct MetadataEvent: Equatable, Sendable {
   let model, project: String?
   let session: MetadataID?
   let pair: UsagePair?
+  var conflicted = false
+  var plannerStep = false
+
+  // A later duplicate must never revive an ambiguous count.
+  func merging(_ other: Self) -> Self {
+    let incompatible = ((plannerStep || other.plannerStep) && at != other.at)
+      || (pair != nil && other.pair != nil && pair != other.pair)
+      || (model != nil && other.model != nil && model != other.model)
+      || (session != nil && other.session != nil && session != other.session)
+      || (project != nil && other.project != nil && project != other.project)
+    if conflicted || other.conflicted || incompatible {
+      return Self(at: min(at, other.at), model: nil, project: nil, session: nil, pair: nil, conflicted: true)
+    }
+    return Self(at: min(at, other.at), model: model ?? other.model, project: project ?? other.project,
+                session: session ?? other.session, pair: pair ?? other.pair,
+                plannerStep: plannerStep || other.plannerStep)
+  }
+}
+
+private struct PlannerStep: Decodable {
+  let type: String
+  let source, status, created_at, model: String?
+  let step_index: Int32?
+  // These are independent reported counters. Cache reads can exceed input,
+  // and reasoning or total fields need not be subsets or sums of this pair.
+  let input_tokens, output_tokens: Int64?
+  var pair: UsagePair? { UsagePair(input_tokens, output_tokens) }
 }
 
 // The decoder only requests fields explicitly declared here. In particular,
@@ -123,11 +172,20 @@ private struct TranscriptLine: Decodable {
   }
   struct Counts: Decodable {
     let input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, total_tokens: Int64?
-    var claude: UsagePair? {
-      guard let input = input_tokens, (0...1_000_000_000).contains(input) else { return nil }
-      let cache = [cache_read_input_tokens, cache_creation_input_tokens].compactMap { $0 }
-      guard cache.allSatisfy({ (0...1_000_000_000).contains($0) }) else { return nil }
-      return UsagePair(input + cache.reduce(0, +), output_tokens)
+    let cache_creation: CacheWrites?
+    struct CacheWrites: Decodable {
+      let ephemeral_5m_input_tokens, ephemeral_1h_input_tokens: Int64?
+    }
+    var claude: (pair: UsagePair?, conflict: Bool) {
+      let split = [cache_creation?.ephemeral_5m_input_tokens, cache_creation?.ephemeral_1h_input_tokens].compactMap { $0 }
+      let reported = [input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens].compactMap { $0 }
+      guard (split + reported).allSatisfy({ (0...1_000_000_000).contains($0) }) else { return (nil, true) }
+      let writes = split.isEmpty ? cache_creation_input_tokens : split.reduce(0, +)
+      guard cache_creation_input_tokens == nil || writes == cache_creation_input_tokens else { return (nil, true) }
+      // Missing counts may be filled by another copy. Contradictions must stick.
+      guard let input = input_tokens, let output = output_tokens else { return (nil, false) }
+      let pair = UsagePair(input + (cache_read_input_tokens ?? 0) + (writes ?? 0), output)
+      return (pair, pair == nil)
     }
     var codex: UsagePair? {
       guard let pair = UsagePair(input_tokens, output_tokens),
@@ -159,23 +217,42 @@ private struct TranscriptParser {
   private var cwd: String?
   private var model: String?
   private var prior: Int64?
-  init(_ tool: TranscriptTool, now: Date) { source = tool; self.now = now }
+  private var priorDelta: Int64?
+  private let plannerSession: String?
+  init(_ tool: TranscriptTool, now: Date, plannerSession: String? = nil) {
+    source = tool
+    self.now = now
+    self.plannerSession = plannerSession
+  }
 
   mutating func broken() {
     file.malformed += 1
+    session = nil
     model = nil
     cwd = nil
     prior = nil
+    priorDelta = nil
   }
 
   mutating func add(_ bytes: Data) {
     if bytes.isEmpty { return }
+    if source == .antigravity {
+      guard let step = try? decoder.decode(PlannerStep.self, from: bytes) else { broken(); return }
+      guard step.type == "PLANNER_RESPONSE", step.status == "DONE", step.source == "MODEL" else { return }
+      guard let plannerSession, let index = step.step_index, index >= 0 else { broken(); return }
+      session = plannerSession
+      record(key: "\(plannerSession):\(index)", timestamp: step.created_at,
+             eventModel: label(step.model, model: true), project: nil, counts: step.pair)
+      return
+    }
     guard let line = try? decoder.decode(TranscriptLine.self, from: bytes) else { broken(); return }
     let key: String
     let eventModel, project: String?
     let counts: UsagePair?
     var checkpoint: Int64?
+    var conflict = false
     switch source {
+    case .antigravity: return
     case .claude:
       guard line.type == "assistant", line.message?.model != "<synthetic>" else { return }
       guard let message = line.message, let id = message.id, !id.isEmpty, id.utf8.count <= 256 else {
@@ -185,18 +262,19 @@ private struct TranscriptParser {
       session = label(line.session)
       eventModel = label(message.model, model: true)
       project = workspace(line.cwd)
-      counts = message.usage?.claude
+      (counts, conflict) = message.usage?.claude ?? (nil, false)
     case .codex:
       guard let p = line.payload else {
-        if line.type == "session_meta" { session = nil; broken() }
-        else if line.type == "turn_context" { broken() }
+        if ["session_meta", "turn_context", "event_msg"].contains(line.type) { broken() }
         return
       }
       if line.type == "session_meta" {
-        session = label(p.session_id ?? p.id)
+        guard let id = label(p.session_id ?? p.id), p.id == nil || p.id == id else { broken(); return }
+        session = id
         cwd = workspace(p.cwd)
         model = nil
         prior = nil
+        priorDelta = nil
         return
       }
       if line.type == "turn_context" {
@@ -206,7 +284,7 @@ private struct TranscriptParser {
       }
       guard line.type == "event_msg", p.type == "token_count", let info = p.info else { return }
       guard let session, let total = info.total_token_usage?.total_tokens, total > 0 else {
-        file.malformed += 1; return
+        broken(); return
       }
       // Do not let a future or corrupt line suppress a later valid checkpoint.
       checkpoint = total
@@ -216,26 +294,46 @@ private struct TranscriptParser {
       // Cumulative snapshots may include inherited context. Count only the
       // latest explicit response, never the running total or its carried seed.
       let last = info.last_token_usage
-      let valid = last?.codex
-      if let previous = prior, previous != total,
-         let n = last?.total_tokens, total - previous != n {
-        file.uncertain += 1
+      // A decreasing checkpoint must not lower the baseline. Advance past
+      // an inconsistent increase so the next consistent response can recover.
+      if let previous = prior {
+        let expected = previous == total ? priorDelta : total - previous
+        conflict = total < previous
+        if let expected, let reported = last?.total_tokens, reported != expected { conflict = true }
+        checkpoint = max(previous, total)
       }
-      counts = (last?.total_tokens ?? Int64.max) <= total ? valid : nil
+      let valid = last?.codex
+      if let n = last?.total_tokens, n > total || valid == nil { conflict = true }
+      counts = conflict ? nil : valid
     }
-    guard let raw = line.timestamp, (20...64).contains(raw.utf8.count),
+    record(key: key, timestamp: line.timestamp, eventModel: eventModel, project: project,
+           counts: counts, checkpoint: checkpoint, conflict: conflict)
+  }
+
+  private mutating func record(key: String, timestamp: String?, eventModel: String?, project: String?,
+                               counts: UsagePair?, checkpoint: Int64? = nil, conflict: Bool = false) {
+    guard let raw = timestamp, (20...64).contains(raw.utf8.count),
           raw.hasSuffix("Z") || raw.suffix(6).first == "+" || raw.suffix(6).first == "-",
           let at = precise.date(from: raw) ?? simple.date(from: raw),
-          at <= now else { file.malformed += 1; return }
-    if let checkpoint { prior = checkpoint }
+          at <= now else { broken(); return }
+    if let checkpoint, prior != checkpoint {
+      // A repeated snapshot may supply missing counts. Keep its original delta.
+      priorDelta = prior.map { checkpoint - $0 }
+      prior = checkpoint
+    }
     guard now.timeIntervalSince(at) <= 30 * 86400 else { return }
     let id = SHA256.hash(data: Data(key.utf8))
     let sid = session.map { SHA256.hash(data: Data($0.utf8)) }
-    let event = MetadataEvent(at: at, model: eventModel, project: project, session: sid, pair: counts)
+    let event = MetadataEvent(at: at, model: eventModel, project: project, session: sid, pair: counts,
+                              conflicted: conflict, plannerStep: source == .antigravity)
     if let old = file.events[id] {
-      if old.pair == nil && counts != nil { file.events[id] = event }
-      else if old.pair != counts && counts != nil { file.uncertain += 1 }
-    } else { file.events[id] = event }
+      let merged = old.merging(event)
+      if merged.conflicted && !old.conflicted { file.uncertain += 1 }
+      file.events[id] = merged
+    } else {
+      if conflict { file.uncertain += 1 }
+      file.events[id] = event
+    }
   }
 }
 
@@ -263,7 +361,9 @@ private struct MetadataResult: Sendable {
   var conflicts = 0
   var events: [MetadataID: MetadataEvent] = [:]
   var updated: Date?
-  var partial: Bool { files == 0 || events.isEmpty || skipped > 0 || malformed > 0 || conflicts > 0 }
+  var status: String?
+  var incomplete = false
+  var partial: Bool { incomplete || files == 0 || events.isEmpty || skipped > 0 || malformed > 0 || conflicts > 0 }
 
   mutating func merge(_ file: FileUsage) {
     files += 1
@@ -272,21 +372,26 @@ private struct MetadataResult: Sendable {
     for (key, event) in file.events {
       if let prior = events[key] {
         duplicates += 1
-        if prior.pair == nil, event.pair != nil { events[key] = event }
-        else if prior.pair != event.pair, event.pair != nil { conflicts += 1 }
+        let merged = prior.merging(event)
+        if merged.conflicted && !prior.conflicted && !event.conflicted { conflicts += 1 }
+        events[key] = merged
       } else { events[key] = event }
     }
   }
 }
 
 private actor TranscriptEngine {
-  private var cache: [SourceStamp: FileUsage] = [:]
+  private struct CacheKey: Hashable {
+    let stamp: SourceStamp
+    let plannerSession: String?
+  }
+  private var cache: [CacheKey: FileUsage] = [:]
   private var root: String?
   private let tool: TranscriptTool
   init(_ tool: TranscriptTool) { self.tool = tool }
   func forget() { cache = [:]; root = nil }
 
-  static func valid(_ folder: URL) -> Bool {
+  static func identity(_ folder: URL) -> FolderIdentity? {
     let path = folder.path
     var s = stat()
     guard folder.isFileURL, path.hasPrefix("/"), path != "/", path.utf8.count <= 4096,
@@ -295,14 +400,14 @@ private actor TranscriptEngine {
       lstat(path, &s) == 0, s.st_mode & S_IFMT == S_IFDIR, s.st_uid == geteuid(),
       s.st_mode & 0o022 == 0, s.st_flags & UInt32(SF_DATALESS) == 0,
       (try? folder.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal) == true
-    else { return false }
-    return true
+    else { return nil }
+    return FolderIdentity(s)
   }
 
-  private func read(_ path: String, stamp: SourceStamp, now: Date,
+  private func read(_ path: String, rootFD: Int32, plannerSession: String?, stamp: SourceStamp, now: Date,
                     deadline: ContinuousClock.Instant, limit: Int) -> FileUsage? {
     guard !Task.isCancelled, ContinuousClock.now < deadline else { return nil }
-    let fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY)
+    let fd = openat(rootFD, path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY)
     guard fd >= 0 else { return nil }
     defer { close(fd) }
     var s = stat()
@@ -310,7 +415,7 @@ private actor TranscriptEngine {
       s.st_nlink == 1, s.st_mode & S_IFMT == S_IFREG, s.st_flags & UInt32(SF_DATALESS) == 0
     else { return nil }
 
-    var parser = TranscriptParser(tool, now: now)
+    var parser = TranscriptParser(tool, now: now, plannerSession: plannerSession)
     var buffer = [UInt8](repeating: 0, count: 65536)
     var line = Data()
     var oversize = false
@@ -346,73 +451,106 @@ private actor TranscriptEngine {
     return parser.file
   }
 
-  func scan(folder: URL, now: Date = Date()) -> MetadataResult {
+  func scan(folder: URL, expected: FolderIdentity, now: Date = Date()) -> MetadataResult {
     guard !Task.isCancelled else { forget(); return MetadataResult(skipped: 1) }
     let deadline = ContinuousClock.now + .seconds(10)
     var result = MetadataResult()
     if root != folder.path { forget(); root = folder.path }
     let fs = FileManager.default
-    guard Self.valid(folder) else { forget(); result.skipped = 1; return result }
+    let unavailable = MetadataResult(skipped: 1, status: "Folder unavailable or replaced. Choose it again.")
+    guard Self.identity(folder) == expected else { forget(); return unavailable }
+    let rootFD = open(folder.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+    guard rootFD >= 0 else { forget(); return unavailable }
+    defer { close(rootFD) }
+    var rootStat = stat()
+    guard fstat(rootFD, &rootStat) == 0, FolderIdentity(rootStat) == expected else {
+      forget(); return unavailable
+    }
     var hadErrors = false
     guard let items = fs.enumerator(at: folder, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-            options: [.skipsHiddenFiles, .skipsPackageDescendants],
+            options: tool == .antigravity ? [.skipsPackageDescendants] : [.skipsHiddenFiles, .skipsPackageDescendants],
             errorHandler: { _, _ in hadErrors = true; return !Task.isCancelled && ContinuousClock.now < deadline }) else {
-      forget(); result.skipped = 1; return result
+      forget(); return unavailable
     }
-    var candidates: [(URL, SourceStamp)] = []
+    var candidates: [(String, SourceStamp, String?)] = []
     var count = 0
     for case let url as URL in items {
       count += 1
       if count > 24_000 || Task.isCancelled || ContinuousClock.now >= deadline {
         result.skipped += 1; break
       }
-      if items.level > 9 { items.skipDescendants(); result.skipped += 1; continue }
+      if items.level > 9 { if url.hasDirectoryPath { items.skipDescendants() }; result.skipped += 1; continue }
+      let parts = url.pathComponents.suffix(items.level)
+      guard !parts.isEmpty, !parts.contains(".."), !parts.contains("/") else {
+        if url.hasDirectoryPath { items.skipDescendants() }; result.skipped += 1; continue
+      }
+      var plannerSession: String?
+      if tool == .antigravity {
+        // Only descend into <UUID>/.system_generated/logs, including the hidden directory.
+        guard let id = parts.first.flatMap({ UUID(uuidString: $0) }),
+              items.level <= 4,
+              parts.dropFirst().prefix(2).elementsEqual([".system_generated", "logs"].prefix(items.level - 1))
+        else { if url.hasDirectoryPath { items.skipDescendants() }; continue }
+        plannerSession = id.uuidString
+      }
+      let relative = parts.joined(separator: "/")
       var s = stat()
-      if lstat(url.path, &s) != 0 || s.st_mode & S_IFMT == S_IFLNK || s.st_flags & UInt32(SF_DATALESS) != 0 {
-        items.skipDescendants()
+      if fstatat(rootFD, relative, &s, AT_SYMLINK_NOFOLLOW) != 0 || s.st_dev != expected.device || s.st_mode & S_IFMT == S_IFLNK || s.st_flags & UInt32(SF_DATALESS) != 0 {
+        if url.hasDirectoryPath { items.skipDescendants() }
         result.skipped += 1
         continue
       }
       if s.st_mode & S_IFMT == S_IFDIR {
+        if tool == .antigravity && items.level >= 4 { items.skipDescendants(); continue }
         if s.st_uid != geteuid() || s.st_mode & 0o022 != 0 || (try? url.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal) != true {
           items.skipDescendants(); result.skipped += 1
         }
         continue
       }
-      guard tool.recognizes(url.lastPathComponent) else { continue }
+      guard (tool != .antigravity || items.level == 4), tool.recognizes(url.lastPathComponent) else { continue }
       guard s.st_mode & S_IFMT == S_IFREG, s.st_uid == geteuid(), s.st_mode & 0o022 == 0, s.st_nlink == 1, s.st_size > 0
       else { result.skipped += 1; continue }
       let stamp = SourceStamp(s)
       if Double(stamp.seconds) + 1 >= now.timeIntervalSince1970 - 30 * 86400 {
-        candidates.append((url, stamp))
+        candidates.append((relative, stamp, plannerSession))
       }
     }
     if hadErrors { result.skipped += 1 }
-    candidates.sort { $0.1.seconds == $1.1.seconds ? $0.0.path < $1.0.path : $0.1.seconds > $1.1.seconds }
+    candidates.sort { $0.1.seconds == $1.1.seconds ? $0.0 < $1.0 : $0.1.seconds > $1.1.seconds }
     result.skipped += max(0, candidates.count - 4096)
-    var fresh: [SourceStamp: FileUsage] = [:]
+    var fresh: [CacheKey: FileUsage] = [:]
     var bytes: Int64 = 128 * 1024 * 1024
     var slots = 100_000
-    for (url, stamp) in candidates.prefix(4096) {
+    for (relative, stamp, plannerSession) in candidates.prefix(4096) {
       if Task.isCancelled { forget(); return MetadataResult(skipped: 1) }
       guard ContinuousClock.now < deadline else { result.skipped += 1; break }
-      if let old = cache[stamp], old.events.count <= slots,
+      let key = CacheKey(stamp: stamp, plannerSession: plannerSession)
+      if let old = cache[key], old.events.count <= slots,
          old.malformed == 0, old.events.values.allSatisfy({
            (0...2_592_000).contains(now.timeIntervalSince($0.at))
          }) {
-        fresh[stamp] = old
+        fresh[key] = old
         slots -= old.events.count
         result.merge(old)
       } else if bytes >= stamp.size, slots > 0, ContinuousClock.now < deadline {
         bytes -= stamp.size
-        guard let file = read(url.path, stamp: stamp, now: now, deadline: deadline, limit: slots) else {
+        guard let file = read(relative, rootFD: rootFD, plannerSession: plannerSession, stamp: stamp, now: now, deadline: deadline, limit: slots) else {
           result.skipped += 1
           continue
         }
-        fresh[stamp] = file
+        fresh[key] = file
         slots -= file.events.count
         result.merge(file)
       } else { result.skipped += 1 }
+    }
+    guard Self.identity(folder) == expected else { forget(); return unavailable }
+    if result.files == 0 {
+      result.status = result.skipped == 0 ? "No recent logs found. Check the selected folder." : "No readable logs. Check folder access."
+    } else if result.events.isEmpty {
+      result.status = result.malformed == 0 ? "No supported events in the last 30 days." : "No usable events. Some records were unreadable."
+    }
+    if result.status == nil && result.events.values.contains(where: { $0.pair == nil }) {
+      result.incomplete = true
     }
     cache = fresh
     if result.files > 0 { result.updated = now }
@@ -471,6 +609,7 @@ private struct SessionTotals {
   @Published private(set) var busy = false
   @Published private(set) var result = MetadataResult()
   @Published private(set) var warning = ""
+  @Published private(set) var unsavedStop = false
   private var task: Task<Void,Never>?
   private var generation = 0
   private var lastAttempt: Date?
@@ -479,7 +618,7 @@ private struct SessionTotals {
   init(_ source: TranscriptTool, profile: URL) {
     tool = source
     engine = TranscriptEngine(source)
-    file = profile.appendingPathComponent(source == .claude ? "usage-claude.json" : "usage-codex.json")
+    file = profile.appendingPathComponent(source.filename)
     let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
     if fd < 0 && errno == ENOENT { return }
     guard fd >= 0 else { warning = "Couldn’t read source settings. Choose the folder again."; return }
@@ -489,8 +628,14 @@ private struct SessionTotals {
       s.st_mode & S_IFMT == S_IFREG, s.st_mode & 0o077 == 0, (1...65536).contains(s.st_size),
       let bytes = try? FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: 65536),
       bytes.count == s.st_size,
-      let decoded = try? JSONDecoder().decode(TranscriptSettings.self, from: bytes), decoded.valid
+      var decoded = try? JSONDecoder().decode(TranscriptSettings.self, from: bytes)
     else { warning = "Source settings unreadable. Collection is off."; return }
+    if decoded.path != nil && decoded.identity == nil {
+      decoded.enabled = false
+      decoded.path = nil
+      warning = "Choose the folder again to confirm its identity. Collection is off."
+    }
+    guard decoded.valid else { warning = "Source settings unreadable. Collection is off."; return }
     settings = decoded
   }
 
@@ -505,6 +650,7 @@ private struct SessionTotals {
       guard data.count <= 65536 else { throw CocoaError(.fileWriteOutOfSpace) }
       try data.write(to: file, options: .atomic)
       settings = copy
+      unsavedStop = false
       notifyOverview()
       warning = ""
       return true
@@ -529,8 +675,14 @@ private struct SessionTotals {
     if !save(copy) {
       settings = copy
       notifyOverview()
+      unsavedStop = true
       warning = "Paused for this session only. The previous setting remains on disk. Retry before quitting."
     }
+  }
+
+  func retryStop() {
+    guard unsavedStop, !settings.enabled else { return }
+    _ = save(settings)
   }
 
   func choose() {
@@ -542,12 +694,13 @@ private struct SessionTotals {
     picker.message = "Choose a trusted local \(tool.rawValue) session folder. Enable collection separately."
     picker.prompt = "Select folder"
     guard picker.runModal() == .OK, let url = picker.url else { return }
-    guard TranscriptEngine.valid(url) else {
+    guard let identity = TranscriptEngine.identity(url) else {
       warning = "Choose an owned local folder, not your home directory or a link."
       return
     }
     var copy = settings
     copy.path = url.path
+    copy.identity = identity
     copy.enabled = false
     if save(copy) { stop() }
   }
@@ -585,7 +738,7 @@ private struct SessionTotals {
     #endif
   }
   func refresh() {
-    guard !busy, settings.enabled, let path = settings.path else { return }
+    guard !busy, settings.enabled, let path = settings.path, let identity = settings.identity else { return }
     timer?.invalidate()
     timer = nil
     busy = true; lastAttempt = Date()
@@ -593,7 +746,7 @@ private struct SessionTotals {
     let index = generation
     task = Task {
       guard !Task.isCancelled, generation == index, settings.enabled else { return }
-      let next = await engine.scan(folder: URL(fileURLWithPath: path))
+      let next = await engine.scan(folder: URL(fileURLWithPath: path), expected: identity)
       guard !Task.isCancelled, generation == index else { return }
       result = next
       busy = false
@@ -619,6 +772,7 @@ private struct SessionTotals {
     summary.partial = result.partial || !settings.enabled || busy || totals.incomplete > 0 ||
       !(0...Double(settings.minutes * 60 + 120)).contains(age)
     summary.updated = result.updated
+    summary.status = busy ? "Scanning" : result.status
     return summary
   }
 }
@@ -635,7 +789,7 @@ private struct TranscriptPanel: View {
         Spacer()
         Picker("Provider", selection: $tool) {
           ForEach(TranscriptTool.allCases) { source in Text(source.rawValue).tag(source) }
-        }.pickerStyle(.segmented).labelsHidden().frame(width: 260)
+        }.pickerStyle(.segmented).labelsHidden().frame(width: 380)
       }
       Text("Optional · Read local session logs for this profile. Only usage fields are decoded. No prompts, answers or tool contents are saved or sent.")
         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -778,14 +932,19 @@ private struct SourcePanel: View {
     let result = source.result
     VStack(alignment: .leading, spacing: 12) {
       controls
-      if !source.warning.isEmpty { Text(source.warning).foregroundStyle(.orange) }
+      if source.unsavedStop {
+        HStack {
+          Text("Paused for this session. Saved settings may resume on launch.").foregroundStyle(.orange)
+          Button("Retry saving off") { source.retryStop() }
+        }
+      } else if !source.warning.isEmpty { Text(source.warning).foregroundStyle(.orange) }
       if source.settings.enabled {
         if let stamp = result.updated {
           Text("Last read \(stamp.formatted(date:.abbreviated,time:.standard)) · \(result.files) files · \(result.duplicates) duplicates ignored")
             .font(.callout).foregroundStyle(.secondary)
         }
         if !source.busy && result.partial {
-          Text("Partial or unavailable · \(result.skipped) skipped · \(result.malformed) unreadable records · \(result.conflicts) uncertain counts. Check permissions and folder choice.")
+          Text(result.status ?? "Partial or unavailable · \(result.skipped) skipped · \(result.malformed) unreadable records · \(result.conflicts) uncertain counts. Check permissions and folder choice.")
             .font(.callout).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)
         }
         breakdown(SessionTotals(result, rates: source.settings.rates, hours: hours))
@@ -795,7 +954,9 @@ private struct SourcePanel: View {
           .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         Spacer()
       }
-      Text(source.tool == .claude
+      Text(source.tool == .antigravity
+        ? "Antigravity CLI · Completed model steps only. Cache and reasoning are never added separately. Project labels are unavailable."
+        : source.tool == .claude
         ? "Claude Code · One assistant message ID per event. Input includes reported cache reads and cache writes."
         : "Codex · Only last response counts from distinct cumulative checkpoints are counted. Inherited context and repeated totals are not added.")
         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
@@ -820,6 +981,23 @@ enum UsageMetadata {
       Task { @MainActor in for source in sources where source.settings.enabled { source.tick() } }
     }
     #endif
+  }
+
+  // Read only already-published state. Never launch a scan from diagnostics.
+  static func healthSummary() -> String {
+    guard !sources.isEmpty else { return "Not initialized" }
+    return sources.map { source in
+      let name = source.tool.rawValue + " · "
+      if source.unsavedStop { return name + "Pause not saved" }
+      if !source.warning.isEmpty { return name + "Check settings" }
+      guard source.settings.enabled else { return name + "Off" }
+      if source.busy { return name + "Scanning" }
+      if let status = source.result.status { return name + status }
+      guard let updated = source.result.updated else { return name + "Waiting for scan" }
+      let age = Date().timeIntervalSince(updated)
+      guard (0...Double(source.settings.minutes * 60 + 120)).contains(age) else { return name + "Scan stale" }
+      return name + (source.result.partial ? "Partial scan" : "Scan complete")
+    }.joined(separator: " • ")
   }
 
   static func overview(hours: Int) -> [UsageMetadataSummary] {
@@ -862,6 +1040,7 @@ enum UsageMetadata {
       .appendingPathComponent("metadata-" + UUID().uuidString)
     try fs.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     defer { try? fs.removeItem(at: dir) }
+    let identity = TranscriptEngine.identity(dir)!
     let source = dir.appendingPathComponent(UUID().uuidString + ".jsonl")
     let rotated = dir.appendingPathComponent(UUID().uuidString + ".jsonl")
     let at = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-1))
@@ -872,22 +1051,22 @@ enum UsageMetadata {
     try data.write(to: rotated)
     try Data((line.replacingOccurrences(of:"unique", with:"unexpected")+"\n").utf8)
       .write(to: dir.appendingPathComponent("credentials.jsonl"))
-    var first = await engine.scan(folder: dir)
+    var first = await engine.scan(folder: dir, expected: identity)
     precondition(first.events.count == 1 && first.files == 2 && first.duplicates == 1 && !first.partial)
-    let cached = await engine.scan(folder: dir)
+    let cached = await engine.scan(folder: dir, expected: identity)
     precondition(first.events == cached.events)
     try fs.removeItem(at: rotated)
     try fs.moveItem(at: source, to: rotated)
     try fs.createSymbolicLink(at: source, withDestinationURL: rotated)
-    let moved = await engine.scan(folder: dir)
+    let moved = await engine.scan(folder: dir, expected: identity)
     precondition(moved.events == cached.events && moved.skipped == 1 && moved.files == 1)
     try fs.removeItem(at: source)
     let pending = line.replacingOccurrences(of: "unique", with: "pending")
     try Data((line + "\n" + pending).utf8).write(to: rotated)
-    let torn = await engine.scan(folder: dir)
+    let torn = await engine.scan(folder: dir, expected: identity)
     precondition(torn.events.count == 1 && torn.malformed == 1 && torn.partial)
     try Data((line + "\n" + pending + "\n").utf8).write(to: rotated)
-    first = await engine.scan(folder: dir)
+    first = await engine.scan(folder: dir, expected: identity)
     precondition(first.events.count == 2 && !first.partial)
     let stats = SessionTotals(first, rates: [:], hours: 24)
     precondition(stats.sessions.count == 1 && stats.all.input == 2048 && stats.all.priced == 0)
@@ -896,25 +1075,25 @@ enum UsageMetadata {
     let replacement = Data((edited + "\n" + pending + "\n").utf8)
     try replacement.write(to: rotated)
     try fs.setAttributes([.modificationDate: originalDate], ofItemAtPath: rotated.path)
-    let changed = await engine.scan(folder: dir)
+    let changed = await engine.scan(folder: dir, expected: identity)
     precondition(SessionTotals(changed, rates: [:], hours: 24).all.input == 4072)
     try fs.setAttributes([.posixPermissions: 0o666], ofItemAtPath: rotated.path)
-    let unsafe = await engine.scan(folder: dir)
+    let unsafe = await engine.scan(folder: dir, expected: identity)
     precondition(unsafe.skipped == 1 && unsafe.events.isEmpty)
     try fs.setAttributes([.posixPermissions: 0o600], ofItemAtPath: rotated.path)
     var huge = Data(repeating: 65, count: 2 * 1024 * 1024 + 1)
     huge.append(10)
     huge.append(data)
     try huge.write(to: rotated)
-    let bounded = await engine.scan(folder: dir)
+    let bounded = await engine.scan(folder: dir, expected: identity)
     precondition(bounded.partial && bounded.malformed == 1 && bounded.events.count == 1)
     let handle = try FileHandle(forWritingTo: rotated)
     try handle.truncate(atOffset: 128 * 1024 * 1024 + 1)
     try handle.close()
-    let tooBig = await engine.scan(folder: dir)
+    let tooBig = await engine.scan(folder: dir, expected: identity)
     precondition(tooBig.skipped == 1 && tooBig.events.isEmpty)
     try fs.removeItem(at: rotated)
-    let cleared = await engine.scan(folder: dir)
+    let cleared = await engine.scan(folder: dir, expected: identity)
     precondition(cleared.partial && cleared.events.isEmpty)
 
     let rollout = dir.appendingPathComponent("rollout-2026-01-01-" + UUID().uuidString + ".jsonl")
@@ -923,10 +1102,53 @@ enum UsageMetadata {
     let event = #"{"type":"event_msg","timestamp":"\#(at)","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":9000},"last_token_usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30}}}}"#
     try Data(([session,context,event,event,""].joined(separator:"\n")).utf8).write(to: rollout)
     let codex = TranscriptEngine(.codex)
-    let logs = await codex.scan(folder: dir)
+    let logs = await codex.scan(folder: dir, expected: identity)
     precondition(logs.events.count == 1 && !logs.partial)
     let aggregate = SessionTotals(logs, rates: [:], hours: 24)
     precondition(aggregate.all.input == 10 && aggregate.all.output == 20 && aggregate.sessions.count == 1)
+    let planner = TranscriptEngine(.antigravity)
+    let logsDir = dir.appendingPathComponent(UUID().uuidString + "/.system_generated/logs")
+    try fs.createDirectory(at: logsDir, withIntermediateDirectories: true)
+    let step = #"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"\#(at)","step_index":7,"model":"gemini-fixture","input_tokens":10,"cache_read_tokens":2,"output_tokens":5,"reasoning_tokens":1,"total_tokens":15,"content":"never-retained"}"#
+    let stepData = Data((step + "\n").utf8)
+    let twin = logsDir.appendingPathComponent("transcript_full.jsonl")
+    try stepData.write(to: twin)
+    let pendingStep = step.replacingOccurrences(of: "DONE", with: "PENDING").replacingOccurrences(of: ":7,", with: ":8,")
+    try Data((step + "\n" + pendingStep + "\n").utf8).write(to: logsDir.appendingPathComponent("transcript.jsonl"))
+    try stepData.write(to: dir.appendingPathComponent("transcript.jsonl"))
+    let report = await planner.scan(folder: dir, expected: identity)
+    precondition(report.events.count == 1 && report.files == 2 && report.duplicates == 1 && !report.partial)
+    precondition(report.events.first?.value.pair == UsagePair(10, 5) && !String(describing: report).contains("never-retained"))
+    try Data((step.replacingOccurrences(of: ":10,", with: ":11,").replacingOccurrences(of: ":15,", with: ":16,") + "\n").utf8).write(to: twin)
+    let ambiguous = await planner.scan(folder: dir, expected: identity)
+    precondition(ambiguous.conflicts == 1 && ambiguous.partial && ambiguous.events.first?.value.pair == nil)
+    let independent = step.replacingOccurrences(of: #""cache_read_tokens":2"#, with: #""cache_read_tokens":20"#)
+      .replacingOccurrences(of: #""reasoning_tokens":1"#, with: #""reasoning_tokens":9"#)
+      .replacingOccurrences(of: #""total_tokens":15"#, with: #""total_tokens":44"#)
+    let noModel = independent.replacingOccurrences(of: #""model":"gemini-fixture","#, with: "")
+    let noCounts = step.replacingOccurrences(of: #""input_tokens":10,"#, with: "")
+    let short = logsDir.appendingPathComponent("transcript.jsonl")
+    try Data((noModel + "\n").utf8).write(to: twin)
+    try Data((noCounts + "\n").utf8).write(to: short)
+    let joined = await planner.scan(folder: dir, expected: identity)
+    let plannerRates = ["gemini-fixture": ManualRate(input: 1, output: 2)]
+    let matched = SessionTotals(joined, rates: plannerRates, hours: 24).all
+    precondition(!joined.partial && matched.priced == 1 && matched.input == 10 && matched.output == 5)
+    let earlier = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-60))
+    try Data((noCounts.replacingOccurrences(of: at, with: earlier) + "\n").utf8).write(to: short)
+    let differentTime = await planner.scan(folder: dir, expected: identity)
+    precondition(differentTime.partial && differentTime.conflicts == 1)
+    precondition(SessionTotals(differentTime, rates: plannerRates, hours: 24).all.priced == 0)
+    try stepData.write(to: short)
+    let repaired = await planner.scan(folder: dir, expected: identity)
+    precondition(!repaired.partial && repaired.events.count == 1)
+    let original = dir.appendingPathExtension("original")
+    try fs.moveItem(at: dir, to: original)
+    defer { try? fs.removeItem(at: original) }
+    try fs.createDirectory(at: dir, withIntermediateDirectories: false)
+    try data.write(to: source)
+    let swapped = await engine.scan(folder: dir, expected: identity)
+    precondition(swapped.events.isEmpty && swapped.status != nil && swapped.updated == nil)
     print("Session log fixture passed real JSONL framing, duplicate rotation, edits, symlink, cache and carried-context checks.")
   }
 
@@ -972,12 +1194,61 @@ enum UsageMetadata {
     for item in [session,context,event,event] { codex.add(Data(item.utf8)) }
     precondition(codex.file.events.count == 1 && codex.file.events.first?.value.pair?.input == 101)
     precondition(codex.file.events.first?.value.project == "beta")
+    func checkpoint(_ n: Int) -> String { event.replacingOccurrences(of: "50000000", with: String(n)) }
+    // The first response is carried on a large seed. Neither an impossible
+    // delta nor its repeated copy is billable. A regression cannot lower prior.
+    for n in [50_000_010, 50_000_010, 49_999_990, 50_000_115, 50_000_115] {
+      codex.add(Data(checkpoint(n).utf8))
+    }
+    var checkpoints = MetadataResult()
+    checkpoints.merge(codex.file)
+    let rate = ["gpt-test": ManualRate(input: 1, output: 2)]
+    let usage = SessionTotals(checkpoints, rates: rate, hours: 24, now: now).all
+    precondition(checkpoints.partial && checkpoints.conflicts == 2 && usage.incomplete == 2)
+    precondition(usage.events == 4 && usage.priced == 2 && usage.input == 202 && usage.output == 8)
+    precondition(abs(usage.estimate - 218e-6) < 1e-10)
+    var delayed = TranscriptParser(.codex, now: now)
+    for line in [session, context, event,
+                 checkpoint(50_000_010).replacingOccurrences(of: "last_token_usage", with: "missing"),
+                 checkpoint(50_000_010),
+                 checkpoint(50_000_115).replacingOccurrences(of: "last_token_usage", with: "missing"),
+                 checkpoint(50_000_115)] {
+      delayed.add(Data(line.utf8))
+    }
+    precondition(delayed.file.uncertain == 1 && delayed.file.events.values.compactMap(\.pair).count == 2)
     var retry = TranscriptParser(.codex, now: now)
     let future = ISO8601DateFormatter().string(from: now.addingTimeInterval(3600))
     for item in [session, context, event.replacingOccurrences(of: at, with: future), event] {
       retry.add(Data(item.utf8))
     }
-    precondition(retry.file.malformed == 1 && retry.file.events.count == 1)
+    precondition(retry.file.malformed == 2 && retry.file.events.isEmpty)
+    for item in [session, context, "{", context, event] { retry.add(Data(item.utf8)) }
+    precondition(retry.file.events.isEmpty)
+    for item in [session, context, event] { retry.add(Data(item.utf8)) }
+    precondition(retry.file.events.count == 1)
+    let split = #""cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":3}"#
+    for (extra, expected) in [(split, Int64?(20)), (split + #","cache_creation_input_tokens":8"#, 20),
+                              (split + #","cache_creation_input_tokens":9"#, nil)] {
+      var parser = TranscriptParser(.claude, now: now)
+      parser.add(Data(message.replacingOccurrences(of: "2}", with: "2," + extra + "}").utf8))
+      precondition(parser.file.events.count == 1 && parser.file.events.first?.value.pair?.input == expected)
+    }
+    let mismatch = message.replacingOccurrences(of: "2}", with: "2," + split + #","cache_creation_input_tokens":9}"#)
+    for copies in [[message, mismatch, message], [mismatch, message]] {
+      var parser = TranscriptParser(.claude, now: now)
+      for line in copies { parser.add(Data(line.utf8)) }
+      parser.add(Data(message.replacingOccurrences(of: "private-source-id", with: "next").utf8))
+      var merged = MetadataResult()
+      merged.merge(parser.file)
+      let billed = SessionTotals(merged, rates: rates, hours: 24, now: now).all
+      precondition(merged.conflicts == 1 && billed.priced == 1 && billed.incomplete == 1 && billed.input == 12)
+    }
+    var conflict = TranscriptParser(.claude, now: now)
+    for item in [message, message.replacingOccurrences(of: "10,", with: "11,"), message] {
+      conflict.add(Data(item.utf8))
+    }
+    precondition(conflict.file.uncertain == 1 && conflict.file.events.first?.value.conflicted == true)
+    precondition(conflict.file.events.first?.value.pair == nil)
     let malformed = message.replacingOccurrences(of: "10,", with: "-5,")
     var invalid = TranscriptParser(.claude, now: now)
     invalid.add(Data(malformed.utf8))
@@ -997,14 +1268,33 @@ enum UsageMetadata {
     source.pause(forget: true)
     precondition(SessionSource(.claude, profile: folder).settings.rates.isEmpty)
     let file = folder.appendingPathComponent("usage-claude.json")
-    let fixture = TranscriptSettings(path: folder.path, enabled: true)
+    let canonical = folder.resolvingSymlinksInPath()
+    let fixture = TranscriptSettings(path: canonical.path, identity: TranscriptEngine.identity(canonical)!, enabled: true)
     try JSONEncoder().encode(fixture).write(to: file, options: .atomic)
     let sessionSource = SessionSource(.claude, profile: folder)
+    precondition(sessionSource.settings.identity == fixture.identity)
     sessionSource.refresh()
     precondition(sessionSource.busy)
     sessionSource.pause(forget: true)
     sessionSource.tick()
     precondition(!sessionSource.busy && sessionSource.result.events.isEmpty && sessionSource.settings.path == nil)
+    try JSONEncoder().encode(fixture).write(to: file, options: .atomic)
+    let saving = SessionSource(.claude, profile: folder)
+    let previous = folder.appendingPathComponent("previous")
+    try fs.moveItem(at: file, to: previous)
+    try fs.createDirectory(at: file, withIntermediateDirectories: false)
+    saving.pause(forget: true)
+    precondition(!saving.settings.enabled && saving.unsavedStop && saving.settings.path == nil)
+    try fs.removeItem(at: file)
+    try fs.moveItem(at: previous, to: file)
+    saving.retryStop()
+    let recovered = SessionSource(.claude, profile: folder)
+    precondition(!saving.unsavedStop && !saving.busy && !recovered.settings.enabled && recovered.settings.path == nil)
+    let unpinned = TranscriptSettings(path: canonical.path, enabled: true, rates: rates)
+    try JSONEncoder().encode(unpinned).write(to: file, options: .atomic)
+    let migrated = SessionSource(.claude, profile: folder)
+    precondition(!migrated.settings.enabled && migrated.settings.path == nil && migrated.settings.rates == rates)
+    precondition(!migrated.warning.isEmpty)
     try Data(repeating: 32, count: 65537).write(to: file)
     let tooLarge = SessionSource(.claude, profile: folder)
     precondition(!tooLarge.settings.enabled && !tooLarge.warning.isEmpty)

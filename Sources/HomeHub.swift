@@ -13,9 +13,10 @@ import AppKit
   @FocusState private var focused: Bool
   @State private var now = Date()
   @State private var git: GitActivityCounts?
+  @State private var activityEnd = Date()
   @State private var machine = "Reading local history…"
   @State private var revision = UUID()
-  private static let names = ["AI sessions", "Limits now", "Git activity", "This Mac", "App activity", "Workflow results"]
+  private var names: [String] { prefs.layout.sections }
   private var hidden: Set<String> { prefs.layout.hiddenHome ?? [] }
   private static func start(_ date: Date, week: Bool, calendar: Calendar = .current) -> Date {
     let midnight = calendar.startOfDay(for: date)
@@ -35,6 +36,7 @@ import AppKit
   }
   private func refresh() {
     now = Date()
+    activityEnd = now
     git = nil
     machine = "Reading local history…"
     revision = UUID()
@@ -42,24 +44,31 @@ import AppKit
 
   private func load() async {
     let token = revision, start = from, end = now
-    if !hidden.contains("This Mac") {
-      let result = await Task.detached(priority: .utility) {
-        do {
-          let rows = try History.shared.rows(from: Int(start.timeIntervalSince1970),
-            through: Int(end.timeIntervalSince1970), keys: ["cpu"])
-          let values = rows.compactMap { number($0, "cpu") }.filter { $0.isFinite && $0 >= 0 && $0 <= 100 }
-          guard !values.isEmpty else { return "No CPU readings in this period" }
-          return String(format: "%.1f%% mean CPU · %d of %d samples", values.reduce(0,+) / Double(values.count), values.count, rows.count)
-        } catch { return "History unavailable · see Diagnostics" }
-      }.value
-      guard token == revision, !Task.isCancelled else { return }
-      machine = result
-    }
+    async let cpu: Void = readMachine(start, end, token, retry: true)
     if !hidden.contains("Git activity") {
       let counts = await GitActivity.counts(from: start, to: end)
       if token == revision && !Task.isCancelled { git = counts }
     }
+    await cpu
   }
+  private func readMachine(_ start: Date, _ end: Date, _ token: UUID, retry: Bool) async {
+    guard !hidden.contains("This Mac") else { return }
+    let result = await Task.detached(priority: .utility) {
+      try? History.shared.cpuSummary(from: Int(start.timeIntervalSince1970),
+        through: Int(end.timeIntervalSince1970))
+    }.value
+    guard token == revision, !Task.isCancelled else { return }
+    guard let result else { machine = "History unavailable · see Diagnostics"; return }
+    if let mean = result.mean {
+      machine = String(format: "%.1f%% mean CPU · %d of %d samples", mean, result.measured, result.samples)
+    } else if retry {
+      machine = "Waiting for a CPU sample…"
+      try? await Task.sleep(for: .seconds(4))
+      guard token == revision, !Task.isCancelled else { return }
+      await readMachine(start, Date(), token, retry: false)
+    } else { machine = "No CPU readings in this period" }
+  }
+
   private var commits: String {
     guard let git else { return "Checking selected folders…" }
     if git.unavailable > git.repositories { return "Git selection unavailable · review folders" }
@@ -69,7 +78,7 @@ import AppKit
       (git.complete ? "" : " · \(git.unavailable) unavailable")
   }
   private func usage(_ value: UsageMetadataSummary) -> String {
-    guard value.updated != nil else { return value.provider + " · Waiting for a scan" }
+    guard value.updated != nil else { return value.provider + " · " + (value.status ?? "Waiting for a scan") }
     var line = value.provider + " · "
     if value.events == 0 { line += "No matching events" }
     else {
@@ -92,13 +101,13 @@ import AppKit
       sessions.append("Local model this run · " + counts)
     }
     let quotas = readings
-    let time = AppActivity.summary(from: from, to: now)
-    let runs = WorkflowResults.summary(from: from, to: now)
+    let time = AppActivity.summary(from: from, to: activityEnd)
+    let runs = WorkflowResults.summary(from: from, to: activityEnd)
     let outcomes = runs.map { "\($0.passed) passed · \($0.failed) failed · \($0.unknown) unknown" }
     let apps = time.map { "\($0.seconds / 60) min \($0.seconds % 60) sec estimated · \($0.apps) apps" }
-    return [
+    let all = [
       Tile(id: "AI sessions", icon: "text.bubble", keywords: "token tokens models costs spend prices projects dollars",
-           detail: sessions.isEmpty ? "Choose Claude Code or Codex folders" : sessions.joined(separator: "\n"), open: { UsageMetadata.show() }),
+           detail: sessions.isEmpty ? "Choose Claude Code, Codex or Antigravity folders" : sessions.joined(separator: "\n"), open: { UsageMetadata.show() }),
       Tile(id: "Limits now", icon: "gauge.with.dots.needle.50percent", keywords: "quota quotas remaining allowance reset pill",
            detail: quotas.isEmpty ? "No current readings · view AI usage" : quotas.joined(separator: "\n"), open: { QuotaDashboard.show() }),
       Tile(id: "Git activity", icon: "arrow.triangle.branch", keywords: "commit commits repositories code projects", detail: commits, open: { GitActivity.show() }),
@@ -107,20 +116,32 @@ import AppKit
            detail: apps ?? "No time recorded · choose apps", open: { AppActivity.show() }),
       Tile(id: "Workflow results", icon: "checklist", keywords: "build builds tests automations jobs",
            detail: outcomes ?? "No confirmed runs · check source", open: { WorkflowResults.show() }),
-    ].filter { !hidden.contains($0.id) && Self.matches($0.id + " " + $0.keywords + " " + $0.detail, query) }
+    ]
+    return names.compactMap { id in all.first { $0.id == id } }
+      .filter { !hidden.contains($0.id) && Self.matches($0.id + " " + $0.keywords + " " + $0.detail, query) }
   }
 
   private var customize: some View {
     Menu {
-      ForEach(Self.names, id: \.self) { name in
+      ForEach(names, id: \.self) { name in
         Toggle(name, isOn: Binding(get: { !hidden.contains(name) }, set: { show in
           var changed = hidden
           if show { changed.remove(name) } else { changed.insert(name) }
           prefs.change { $0.hiddenHome = changed }
-        })).disabled(!hidden.contains(name) && Self.names.filter { !hidden.contains($0) }.count == 1)
+        })).disabled(!hidden.contains(name) && names.filter { !hidden.contains($0) }.count == 1)
       }
       Divider()
+      Menu("Move to first position") {
+        ForEach(names.filter { !hidden.contains($0) }, id: \.self) { name in
+          Button(name) { prefs.change { $0.first(name) } }
+        }
+      }
+      Toggle("Single column", isOn: Binding(get: { prefs.layout.homeList == true },
+        set: { enabled in prefs.change { $0.homeList = enabled } }))
       Button("Show all") { prefs.change { $0.hiddenHome = nil } }
+      Button("Restore Home layout") {
+        prefs.change { $0.hiddenHome = nil; $0.homeList = nil; $0.homeOrder = nil }
+      }
     } label: { Label("Widgets", systemImage: "square.grid.2x2") }.fixedSize()
   }
 
@@ -161,7 +182,8 @@ import AppKit
       if matches.isEmpty {
         Text("No visible summaries match. Try “tokens” or “CPU”, or check Widgets.").foregroundStyle(.secondary)
       }
-      LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 12, alignment: .top)], spacing: 12) {
+      LazyVGrid(columns: [GridItem(prefs.layout.homeList == true ? .flexible() : .adaptive(minimum: 280),
+        spacing: 12, alignment: .top)], spacing: 12) {
         ForEach(matches) { item in
           Button(action: item.open) {
             VStack(alignment: .leading, spacing: 10) {
@@ -192,6 +214,9 @@ import AppKit
     .frame(maxWidth: 1130, alignment: .leading)
     .onReceive(NotificationCenter.default.publisher(for: Notification.Name("opsLocalSessionsChanged"))) { _ in
       readSessions()
+    }
+    .onReceive(NotificationCenter.default.publisher(for: Notification.Name("opsLocalActivityChanged"))) { _ in
+      activityEnd = Date()
     }
     .onAppear { readings = QuotaDashboard.homeReadings(at: Date()) }
     .onReceive(NotificationCenter.default.publisher(for: QuotaDashboard.readingsChanged)) { _ in

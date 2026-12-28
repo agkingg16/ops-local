@@ -106,8 +106,10 @@ private struct LocalDigest: Codable, Sendable, Identifiable {
 
   static func compute(_ period: ReportPeriod, history: History) throws -> Self {
     var stats = ReportMetric.allCases.map { MetricRollup(id: $0) }
+    try Task.checkCancellation()
     let rows = try history.rows(from: period.start, through: period.end - 1, keys: stats.map { $0.id.rawValue })
     for row in rows {
+      try Task.checkCancellation()
       for i in stats.indices {
         if let value = row[stats[i].id.rawValue] as? Double { stats[i].add(value) }
       }
@@ -186,7 +188,9 @@ private final class DigestModel: ObservableObject {
   @Published private(set) var preview: LocalDigest?
   @Published private(set) var busy = false
   @Published var selected: ReportPeriod?
-  private(set) var blocked = false
+  @Published private(set) var blocked = false
+  @Published private(set) var needsRetry = false
+  private var worker: Task<Void, Never>?
   private var generation = 0
 
   init(directory: URL, history: History = .shared) {
@@ -219,28 +223,54 @@ private final class DigestModel: ObservableObject {
     }
   }
 
+  // Revocation is immediate even when the profile becomes unwritable.
+  // Never turn a failed request to enable collection into a later opt-in.
   func configure(_ edit: (inout DigestStore) -> Void) {
-    guard change(edit) else { pauseAfterFailure(); return }
+    guard !blocked || needsRetry else { return }
+    var next = store
+    edit(&next)
+    if needsRetry && (!next.automatic.isSubset(of: store.automatic) || (next.includeGit && !store.includeGit)) {
+      return
+    }
     invalidate()
-    check()
+    if persistSettings(next) { check() }
   }
 
   func clear() {
-    guard !blocked else { return }
-    if change({ $0 = DigestStore() }) {
-      invalidate()
-      selected = nil
-    } else { pauseAfterFailure() }
+    guard !blocked || needsRetry else { return }
+    invalidate()
+    selected = nil
+    store = DigestStore()
+    _ = persistSettings(store)
   }
 
-  private func pauseAfterFailure() {
-    invalidate()
-    blocked = true
-    errorText = "Couldn’t update the report file. Scheduling is paused for this session. Previous settings remain on disk."
+  func retryStop() {
+    guard needsRetry else { return }
+    _ = persistSettings(store)
+  }
+
+  private func persistSettings(_ next: DigestStore) -> Bool {
+    do {
+      try next.save(file)
+      store = next
+      blocked = false
+      needsRetry = false
+      errorText = ""
+      return true
+    } catch {
+      store.automatic.formIntersection(next.automatic)
+      store.includeGit = store.includeGit && next.includeGit
+      blocked = true
+      needsRetry = true
+      errorText = "Reports are paused for this session. Couldn’t save changes. Retry before quitting or previous settings may resume."
+      return false
+    }
   }
 
   func invalidate() {
     generation &+= 1
+    worker?.cancel()
+    worker = nil
     busy = false
     preview = nil
   }
@@ -258,40 +288,53 @@ private final class DigestModel: ObservableObject {
     } else { periods = store.due(at: now) }
     guard !periods.isEmpty else { return }
     let token = generation
-    let includeGit = store.includeGit
+    let selection = store.includeGit ? GitReadGate.shared.permit() : nil
+    guard selection?.active != false else { return }
     let history = self.history
     busy = true
-    Task {
-      defer { if token == generation { busy = false } }
+    worker = Task {
+      defer {
+        if token == generation { busy = false; worker = nil }
+      }
       for period in periods {
         guard token == generation else { return }
         do {
-          var report = try await Task.detached(priority: .utility) {
+          let compute = Task.detached(priority: .utility) {
             try LocalDigest.compute(period, history: history)
-          }.value
+          }
+          var report = try await withTaskCancellationHandler {
+            try await compute.value
+          } onCancel: { compute.cancel() }
           guard token == generation else { return }
-          if includeGit {
+          if let selection {
             let counts = await GitActivity.counts(
               from: Date(timeIntervalSince1970: Double(period.start)),
-              to: Date(timeIntervalSince1970: Double(period.end)))
+              to: Date(timeIntervalSince1970: Double(period.end)), permit: selection)
             report.git = ReportGit(selected: counts.repositories, unavailable: counts.unavailable,
                                    commits: counts.complete && counts.repositories > 0 ? counts.total : nil)
           }
           guard token == generation else { return }
-          guard report.valid else { throw CocoaError(.fileReadCorruptFile) }
-          if cycle != nil {
-            preview = report
-            selected = nil
-            errorText = ""
-          } else {
-            guard change({ $0.add(report) }) else { return }
-          }
+          guard try publish(report, previewOnly: cycle != nil, selection: selection) else { return }
         } catch {
           if token == generation { errorText = "Couldn’t build a report from local history. Automatic reports retry in five minutes." }
           return
         }
       }
     }
+  }
+
+  // The scan can finish before Forget but resume on the main actor afterward.
+  // Recheck its original permit without suspending before preview or storage.
+  func publish(_ report: LocalDigest, previewOnly: Bool, selection: GitReadGate.Permit?) throws -> Bool {
+    guard report.valid else { throw CocoaError(.fileReadCorruptFile) }
+    if report.git != nil {
+      guard store.includeGit, selection?.active == true else { return false }
+    }
+    if !previewOnly { return change { $0.add(report) } }
+    preview = report
+    selected = nil
+    errorText = ""
+    return true
   }
 
   func open(_ period: ReportPeriod) {
@@ -382,16 +425,23 @@ private struct DigestView: View {
                     else { settings.automatic.remove(cycle) }
                   }
                 }))
+                .disabled(model.needsRetry && !model.store.automatic.contains(cycle))
             }
             Spacer()
             Toggle("Include Git totals", isOn: Binding(get: { model.store.includeGit },
                 set: { value in model.configure { $0.includeGit = value } }))
+              .disabled(model.needsRetry && !model.store.includeGit)
           }
           Text("While open, Ops Local saves the last completed day or Monday–Sunday week. Enabling a schedule or reopening catches up only the most recent period.")
           Text("This profile keeps 30 daily and 12 weekly reports. Nothing is sent. Previews aren’t saved.")
         }.font(.callout).frame(maxWidth: .infinity, alignment: .leading).padding(5)
-      }.disabled(model.blocked)
-      if !model.errorText.isEmpty { Text(model.errorText).foregroundStyle(.orange).font(.callout) }
+      }.disabled(model.blocked && !model.needsRetry)
+      if !model.errorText.isEmpty {
+        HStack {
+          Text(model.errorText).foregroundStyle(.orange).font(.callout).fixedSize(horizontal: false, vertical: true)
+          if model.needsRetry { Button("Retry saving") { model.retryStop() } }
+        }
+      }
       HStack {
         Menu("Saved reports (\(model.store.items.count))") {
           ForEach(model.store.items) { report in
@@ -402,7 +452,7 @@ private struct DigestView: View {
         }.fixedSize().disabled(model.store.items.isEmpty)
         Spacer()
         Button("Clear reports…", role: .destructive) { confirmClear = true }
-          .disabled(model.blocked || (model.store.items.isEmpty && model.store.automatic.isEmpty && !model.store.includeGit && model.preview == nil))
+          .disabled((model.blocked && !model.needsRetry) || (model.store.items.isEmpty && model.store.automatic.isEmpty && !model.store.includeGit && model.preview == nil))
       }
       Divider()
       ScrollView {
@@ -433,19 +483,23 @@ enum ScheduledReports {
     model?.invalidate()
   }
 
-  static func start() {
-    guard model == nil else { return }
-    let state = DigestModel(directory: liveState)
-    model = state
-    selectionObserver = NotificationCenter.default.addObserver(
+  private static func observeSelection(_ state: DigestModel) -> NSObjectProtocol {
+    NotificationCenter.default.addObserver(
       forName: Notification.Name("opsLocalGitSelectionChanged"), object: nil, queue: .main
     ) { _ in
-      Task { @MainActor in
+      MainActor.assumeIsolated {
         guard state.store.includeGit else { return }
         state.invalidate()
         state.check()
       }
     }
+  }
+
+  static func start() {
+    guard model == nil else { return }
+    let state = DigestModel(directory: liveState)
+    model = state
+    selectionObserver = observeSelection(state)
     let poll = Timer(timeInterval: 300, repeats: true) { _ in
       Task { @MainActor in state.check() }
     }
@@ -545,9 +599,69 @@ enum ScheduledReports {
     second.clear()
     let cleared = try DigestStore.read(path)
     precondition(cleared.items.isEmpty && cleared.automatic.isEmpty)
+    // Simulate a finished scan whose main-actor continuation runs after
+    // revocation, including the case where a new selection is active again.
+    let gate = GitReadGate()
+    let completed = gate.permit()
+    second.configure { $0.includeGit = true }
+    let observer = observeSelection(second)
+    let shown = try second.publish(withGit, previewOnly: true, selection: completed)
+    precondition(shown && second.preview != nil)
+    gate.pause()
+    NotificationCenter.default.post(name: Notification.Name("opsLocalGitSelectionChanged"), object: nil)
+    precondition(second.preview == nil)
+    NotificationCenter.default.removeObserver(observer)
+    gate.resume()
+    let before = try Data(contentsOf: path)
+    for previewOnly in [false, true] {
+      let accepted = try second.publish(withGit, previewOnly: previewOnly, selection: completed)
+      precondition(!accepted && second.preview == nil && second.store.items.isEmpty)
+    }
+    let after = try Data(contentsOf: path)
+    precondition(before == after)
+    let savedCurrent = try second.publish(withGit, previewOnly: false, selection: gate.permit())
+    precondition(savedCurrent && second.store.items.count == 1)
+    second.clear()
+
     let failed = DigestModel(directory: directory.appendingPathComponent("not-present"))
     failed.configure { $0.includeGit = true }
     precondition(failed.blocked && !failed.busy && !failed.store.includeGit)
+
+    precondition(failed.needsRetry)
+    try fs.createDirectory(at: directory.appendingPathComponent("not-present"), withIntermediateDirectories: false)
+    failed.retryStop()
+    precondition(!failed.needsRetry && !failed.store.includeGit && !failed.blocked)
+
+    // Preserve existing reports on pause. A failed Clear must stay empty
+    // in memory, then persist the deletion on retry.
+    let saved = directory.appendingPathComponent("saved-report")
+    for clearAll in [false, true] {
+      var existing = DigestStore(automatic: [.daily], includeGit: true)
+      existing.add(digest)
+      try existing.save(path)
+      let pending = DigestModel(directory: directory, history: history)
+      pending.check(preview: .daily)
+      precondition(pending.busy)
+      try fs.moveItem(at: path, to: saved)
+      try fs.createDirectory(at: path, withIntermediateDirectories: false)
+      if clearAll { pending.clear() }
+      else {
+        pending.configure { $0.includeGit = false }
+        pending.configure { $0.automatic.remove(.daily) }
+      }
+      precondition(pending.blocked && pending.needsRetry && !pending.busy)
+      precondition(pending.store.automatic.isEmpty && !pending.store.includeGit)
+      precondition(pending.store.items.count == (clearAll ? 0 : 1))
+      try fs.removeItem(at: path)
+      try fs.moveItem(at: saved, to: path)
+      pending.check()
+      pending.configure { $0.includeGit = true }
+      precondition(!pending.busy && !pending.store.includeGit && pending.needsRetry)
+      pending.retryStop()
+      let restored = try DigestStore.read(path)
+      precondition(!pending.blocked && !pending.needsRetry && !pending.busy)
+      precondition(restored.automatic.isEmpty && !restored.includeGit && restored.items.count == (clearAll ? 0 : 1))
+    }
 
     let live = DigestModel(directory: directory, history: History(directory: directory))
     func waitForCheck() {

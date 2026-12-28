@@ -40,47 +40,103 @@ let profileName = try? StorageProfile.name(arguments: Array(CommandLine.argument
 
 // Storage belongs to the current macOS user. Nothing is read from other
 // installations. The test binary uses an isolated temporary directory.
-private let storageRoot: URL = {
-  let files = FileManager.default
-  #if OPS_TEST
-    return files.temporaryDirectory.appendingPathComponent(
-      "ops-check-\(UUID().uuidString)", isDirectory: true)
-  #else
-    return files.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-      .appendingPathComponent("Ops Local", isDirectory: true)
-  #endif
-}()
+// A cached pathname could silently switch profiles after a rename. Keep the
+// directory descriptor open and give URL clients a verified Darwin object-ID
+// path that continues to name that directory across renames.
+struct PinnedProfile {
+  let root: URL
+  let directory: URL
+  private let handles: [FileHandle]
 
-let liveState: URL = profileName.map {
-  storageRoot.appendingPathComponent("Profiles", isDirectory: true)
-    .appendingPathComponent($0, isDirectory: true)
-} ?? storageRoot
-
-private func prepareDirectory(_ directory: URL, preservingPermissions: Bool = false) throws {
-  let files = FileManager.default
-  try files.createDirectory(
-    at: directory, withIntermediateDirectories: true,
-    attributes: [.posixPermissions: 0o700])
-  let props = try directory.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
-  guard props.isSymbolicLink != true && props.isDirectory == true else {
-    throw CocoaError(.fileWriteNoPermission)
+  private static let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC
+  private struct UnsupportedVolume: LocalizedError {
+    var errorDescription: String? {
+      "This volume cannot keep the profile tied to its original folder. Ops Local needs storage that supports persistent file IDs."
+    }
   }
-  if preservingPermissions {
-    let attributes = try files.attributesOfItem(atPath: directory.path)
-    guard let mode = attributes[.posixPermissions] as? NSNumber,
-      mode.intValue & 0o077 == 0
-    else { throw CocoaError(.fileWriteNoPermission) }
-  } else {
-    try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+
+  init(root location: URL, name: String?, createSupport: Bool = false) throws {
+    if let name, (try? StorageProfile.name(arguments: ["--profile", name])) != name {
+      throw CocoaError(.fileWriteInvalidFileName)
+    }
+    guard location.isFileURL else { throw CocoaError(.fileWriteInvalidFileName) }
+    let base = open(location.deletingLastPathComponent().path, Self.flags)
+    guard base >= 0 else { throw CocoaError(.fileWriteNoPermission) }
+    defer { close(base) }
+    var parent = base
+    var opened = [FileHandle]()
+    var pinned = [URL]()
+    if createSupport {
+      for component in ["Library", "Application Support"] {
+        guard mkdirat(parent, component, 0o700) == 0 || errno == EEXIST
+        else { throw CocoaError(.fileWriteNoPermission) }
+        let fd = openat(parent, component, Self.flags)
+        guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
+        opened.append(FileHandle(fileDescriptor: fd, closeOnDealloc: true))
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid() else { throw CocoaError(.fileWriteNoPermission) }
+        parent = fd
+      }
+    }
+    let parts = [location.lastPathComponent] + (name.map { ["Profiles", $0] } ?? [])
+    for (index, component) in parts.enumerated() {
+      guard !component.isEmpty, component != ".", component != "..", !component.contains("/"),
+        mkdirat(parent, component, 0o700) == 0 || errno == EEXIST
+      else { throw CocoaError(.fileWriteNoPermission) }
+      let fd = openat(parent, component, Self.flags)
+      guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
+      opened.append(FileHandle(fileDescriptor: fd, closeOnDealloc: true))
+      var info = stat()
+      guard fstat(fd, &info) == 0, info.st_uid == geteuid(),
+        info.st_flags & UInt32(SF_DATALESS) == 0 else { throw CocoaError(.fileWriteNoPermission) }
+      if index == parts.count - 1 {
+        guard fchmod(fd, 0o700) == 0 else { throw CocoaError(.fileWriteNoPermission) }
+      } else if info.st_mode & 0o077 != 0 {
+        throw CocoaError(.fileWriteNoPermission)
+      }
+      let path = "/.vol/\(info.st_dev)/\(info.st_ino)"
+      let check = open(path, Self.flags)
+      guard check >= 0 else { throw UnsupportedVolume() }
+      defer { close(check) }
+      var identity = stat()
+      guard fstat(check, &identity) == 0, identity.st_dev == info.st_dev,
+        identity.st_ino == info.st_ino else { throw UnsupportedVolume() }
+      pinned.append(URL(fileURLWithPath: path, isDirectory: true))
+      parent = fd
+    }
+    handles = opened
+    root = pinned[0]
+    directory = pinned[parts.count - 1]
   }
 }
 
+private let activeStorage = Result {
+  let name = try StorageProfile.name(arguments: Array(CommandLine.arguments.dropFirst()))
+  #if OPS_TEST
+    let trusted = FileManager.default.temporaryDirectory
+    let folder = "ops-check-" + UUID().uuidString
+    let support = false
+  #else
+    let trusted = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+      .deletingLastPathComponent().deletingLastPathComponent()
+    let folder = "Ops Local"
+    let support = true
+  #endif
+  guard let physical = realpath(trusted.path, nil) else { throw CocoaError(.fileWriteNoPermission) }
+  defer { free(physical) }
+  let base = URL(fileURLWithPath: String(cString: physical), isDirectory: true)
+  return try PinnedProfile(root: base.appendingPathComponent(folder, isDirectory: true),
+    name: name, createSupport: support)
+}
+
+// Some models initialize before main's throwing startup check. A non-directory
+// parent makes those accesses fail closed if preparing the profile failed.
+private let unavailableStorage = URL(fileURLWithPath: "/dev/null/unavailable", isDirectory: true)
+let liveState = (try? activeStorage.get().directory) ?? unavailableStorage
+let profilePickerRoot = (try? activeStorage.get().root) ?? unavailableStorage
+
 func prepareStorage() throws {
-  if profileName != nil {
-    try prepareDirectory(storageRoot, preservingPermissions: true)
-    try prepareDirectory(liveState.deletingLastPathComponent(), preservingPermissions: true)
-  }
-  try prepareDirectory(liveState)
+  _ = try activeStorage.get()
 }
 
 func holdProfileLock(in profile: URL) throws -> FileHandle {
@@ -89,7 +145,7 @@ func holdProfileLock(in profile: URL) throws -> FileHandle {
   guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
   var info = stat()
   guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-    info.st_uid == geteuid(), info.st_mode & 0o077 == 0
+    info.st_nlink == 1, info.st_uid == geteuid(), info.st_mode & 0o077 == 0
   else {
     close(fd)
     throw CocoaError(.fileWriteNoPermission)

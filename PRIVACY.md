@@ -9,14 +9,19 @@ features below can contact external providers through software you install.
 While running, the app reads system counters about CPU, memory, storage,
 network traffic volume, graphics, battery, temperatures and fans. It uses
 process names and IDs in memory to show active processes. The history
-database contains timestamps and numeric readings only. It excludes process
+database holds numeric readings, timing and retention settings. It excludes process
 names, command lines, file contents, network destinations and message text.
 
 The app stores its files under `~/Library/Application Support/Ops Local/`.
 
-- `history.sqlite3` holds up to one numeric sample per minute. Starting in version
-  0.2.0, readings remain until you explicitly clear history. Chart ranges
-  limit what you see without deleting older samples.
+- `history.sqlite3` holds up to one numeric sample per minute. By default
+  history stays until you clear it. The dashboard’s **Hardware history**
+  menu offers 30, 90 or 365 days of retention. With expiry enabled, the
+  database uses clock and uptime values to check for unexpected time changes.
+  Each successful fresh sample can delete up to 1,440 expired rows. Cleanup
+  can lag after downtime or a clock change. Chart ranges only change what
+  you see. Clearing history preserves the retention setting and leaves saved
+  reports and exports in place.
 - `widgets.json` saves menu bar selections. `menu-display.json` stores
   icon mode, unit choices and the network direction. Live memory pressure
   appears in the RAM meter and is not saved in the history database.
@@ -56,18 +61,20 @@ checks against the same account.
 Home combines current limits, session summaries, local Git counts, mean CPU,
 sampled app time and workflow counts. Search text filters visible summaries
 locally and stays in the current view. It is never submitted as an AI prompt.
-`dashboard.json` saves hidden widgets. Hiding a widget does not revoke
-source access or erase history.
+Hiding a widget leaves its source permissions and saved data in place.
 
 | File in this profile | Saved locally | Stop or remove |
 | --- | --- | --- |
 | `collection.json` | Limit check switches, intervals, approved CLI paths and selection mode | Turn off each source in **Automatic checks…**. Disabling a CLI check clears its approval there. **Use automatic** separately forgets the explicit selection in `tools.json`. |
-| `usage-claude.json`, `usage-codex.json` | Selected absolute session folder, enabled state, interval and model names with any manually entered rates | Pause to clear in-memory results. **Forget…** also removes the folder selection and rates. |
+| `usage-claude.json`, `usage-codex.json`, `usage-antigravity.json` | Absolute session folder path, device and inode, enabled state, interval and model names with any manually entered rates | Pause to clear in-memory results. **Forget…** also removes the folder selection and rates. |
 | `app-activity.json` | Selected bundle IDs, sampling choices and estimated seconds per hour | **Pause** retains totals. Remove an app to clear its rows or **Reset activity…** to clear all selected apps and totals. |
 | `workflow-results.json` | Folder path, device and inode, enabled state and cadence | **Pause** clears the view. **Clear** removes the selection and schedule. The source files stay in place. |
 
 Session scans read JSONL bytes, which can include sensitive chat content.
-The decoder extracts metadata fields only. In memory the index can include
+The Antigravity CLI reader includes the hidden `.system_generated/logs`
+directory in UUID session folders. It reads only `transcript.jsonl` and
+`transcript_full.jsonl` there. A changed folder identity requires a new
+selection. The decoder extracts metadata fields only. In memory the index can include
 timestamps, model labels, final working-folder names, hashed identifiers and
 token counts from the past 30 days. Model and project labels can reveal
 private information. Session scans never upload these files or persist a
@@ -88,11 +95,19 @@ and result objects. The originating tools control source-file retention.
 
 ## Optional settings and local alerts
 
-- `dashboard.json` stores the tile order, visibility, columns, network direction
-  and AI section preference. Diagnostics uses live availability and write status.
+- `dashboard.json` stores Home and Mac order, visibility, column choices,
+  network direction and AI section visibility. **Export current…** in
+  **Dashboard layouts…** saves these choices in JSON at the location you
+  select. It excludes profile names, paths, activity, accounts and collector
+  settings. An imported layout can show previously hidden summaries, including
+  Git counts from already selected folders. It cannot select new sources.
+  Delete exports separately, including copies in synced folders.
+- **Diagnostics → Check files** checks local tool availability without
+  starting a provider check.
 - `alerts.json` stores enabled thresholds. Banners appear only while the app is
   running. No alert history or system notification permission is required.
-- `quota-display.json` stores the pill, window and history settings. If enabled,
+- `quota-display.json` stores pill settings, the default limit, per-provider
+  window choices and history preferences. If enabled,
   `quota-history.json` stores hourly peaks for up to 720 clock hours, including
   the current hour. Records contain provider, limit duration, percentage and
   timestamps. Account switches share the profile. Turn history off and confirm
@@ -105,7 +120,9 @@ and result objects. The originating tools control source-file retention.
 ## Timeline, Git and automatic reports
 
 - Timeline combines the selected profile’s hardware samples with optional
-  local Git counts and saved weekly quota peaks. It keeps no separate log.
+  local Git counts, saved weekly quota peaks, estimated time across selected
+  apps and workflow outcomes. App and workflow summaries refresh when those
+  sources change. Timeline keeps no separate log.
 - Git starts with no folders selected. `git-projects.json` stores absolute
   paths, which can contain your username. Ops Local asks local Git for
   commit timestamps and counts them in memory. No commit subjects, authors,
@@ -115,6 +132,8 @@ and result objects. The originating tools control source-file retention.
   hardware summaries and optional aggregate commit and repository counts.
   It excludes folder names and account identifiers. Reports are off by
   default, stay on your Mac and are never emailed. Previews are temporary.
+  App time and workflow results in **Open in Timeline** come from the
+  current sources and are excluded from the saved report.
   Saved snapshots survive forgetting a repository and clearing hardware
   history. **Clear reports** removes reports and resets the schedule.
 
@@ -177,12 +196,31 @@ Use trusted command-line tools. They run as your macOS user and manage their
 own authentication, network access, policies and logs. Provider and
 organization retention rules can apply even when Ops Local saves no chat.
 
+## If a stop or removal fails
+
+If the profile cannot save an opt-out, the affected check stops for this
+session. A failed **Forget** in Git activity pauses all Git reads in this
+profile. A failed report settings change pauses reports. **Previous settings
+or data may return at the next launch.** Check free space and profile write
+access. Retry before quitting and make sure the warning clears.
+
+| Where the warning appears | Retry control |
+| --- | --- |
+| Automatic checks, Session activity or Software updates | **Retry saving off** |
+| App activity or Workflow results | **Retry saving paused settings** |
+| Git activity | **Retry saving removal** |
+| Reports | **Retry saving** |
+
+App activity and workflow results also retry pending stops during normal
+quit. A forced quit can skip that retry. Turning off a check cannot recall
+a request already delivered to a provider.
+
 ## Clearing data
 
 Use **Clear history** in the dashboard to delete hardware samples. Collection
 continues while the app runs. Quota peaks, app activity, saved prompts and
-reports have separate controls. If saving a change fails, a previous setting
-may resume at launch. Resolve the warning before relying on a pause or reset.
+reports have separate controls. For quota history, use **Retry clearing
+saved peaks** if removal fails.
 
 To remove one named profile, disconnect any Claude Code status line pointing
 to it, quit that copy and remove only its folder under `Profiles/`. To remove
@@ -190,5 +228,5 @@ all profiles, first disconnect the helper and turn off **Open at Login**.
 Quit every copy and remove `~/Library/Application Support/Ops Local/`.
 That folder includes the default profile and all named profiles. Remove the
 app bundle and revoke any Accessibility permission separately. Original
-transcripts, Git folders, workflow results, exported reports, provider records,
+transcripts, Git folders, workflow results, exported layouts and reports, provider records,
 clipboard contents and backups are outside these controls.

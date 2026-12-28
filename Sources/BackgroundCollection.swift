@@ -45,8 +45,8 @@ private struct Schedule: Codable {
     return states[source] ?? "Waiting for check"
   }
 
-  private var pending = Set<QuotaSource>()
-  private var generations: [QuotaSource: Int] = [:]
+  private var pending = [QuotaSource: QuotaReadPermit]()
+  @Published private(set) var unsavedStop = false
   private var panel = PanelFreshness()
   @Published private var settings: [String: Schedule] = [:]
   @Published private(set) var states: [QuotaSource: String] = [:]
@@ -120,8 +120,9 @@ private struct Schedule: Codable {
       return
     }
     let schedule = Schedule(enabled: active, minutes: minutes, tool: path)
+    if !active { pending[source]?.cancel() }
     guard save(schedule, for: source, stopping: !active) else { return }
-    generations[source, default: 0] += 1
+    pending[source]?.cancel()
     due[source] = nil
     if !active {
       retryAfterPending.remove(source)
@@ -135,16 +136,27 @@ private struct Schedule: Codable {
   private func save(_ schedule: Schedule, for source: QuotaSource, stopping: Bool) -> Bool {
     var next = settings
     next[source.id] = schedule
+    return persist(next, stopping: stopping)
+  }
+
+  func retryStop() {
+    guard valid, unsavedStop else { return }
+    _ = persist(settings, stopping: true)
+  }
+
+  private func persist(_ next: [String: Schedule], stopping: Bool) -> Bool {
     do {
       let data = try JSONEncoder().encode(next)
       guard data.count <= 32768 else { throw CocoaError(.fileWriteUnknown) }
       try data.write(to: file, options: .atomic)
       warning = ""
+      unsavedStop = false
     } catch {
       guard stopping else {
         warning = "Couldn’t save this setting. The previous choice remains active."
         return false
       }
+      unsavedStop = true
       warning = "Stopped for this session. Couldn’t save the off setting. Retry before quitting."
     }
     settings = next
@@ -170,7 +182,7 @@ private struct Schedule: Codable {
       let period = Double(interval(source) * 60)
       if let date = due[source], date > now, date.timeIntervalSince(now) <= period { return false }
       due[source] = now.addingTimeInterval(period)
-      if pending.contains(source) {
+      if pending[source] != nil {
         retryAfterPending.insert(source)
         return false
       }
@@ -194,7 +206,7 @@ private struct Schedule: Codable {
   }
 
   private func poll(_ source: QuotaSource) {
-    guard enabled(source), !pending.contains(source) else { return }
+    guard enabled(source), pending[source] == nil else { return }
     if source == .codex || source == .gemini {
       guard let expected = approved(source, current: resolved(source)) else {
         expires[source] = nil
@@ -215,10 +227,10 @@ private struct Schedule: Codable {
     } else if source == .duet {
       Task {
         let result = await Task.detached(priority: .utility) { () -> Result<Double, PanelReadError> in
-          do { return .success(try DuetPanelReader.read()) }
+          do { return .success(try DuetPanelReader.read(permit: token)) }
           catch { return .failure(error as? PanelReadError ?? .incomplete) }
         }.value
-        guard generations[source, default: 0] == token else {
+        guard !token.cancelled else {
           finish(source, token, usage: nil, error: "")
           return
         }
@@ -232,23 +244,26 @@ private struct Schedule: Codable {
     }
   }
 
-  func begin(_ source: QuotaSource) -> Int? {
-    guard pending.insert(source).inserted else { return nil }
+  func begin(_ source: QuotaSource, canonical: String? = nil) -> QuotaReadPermit? {
+    guard pending[source] == nil else { return nil }
+    let token = QuotaReadPermit(canonical: canonical)
+    pending[source] = token
     expires[source] = nil
     states[source] = "Checking…"
-    return generations[source, default: 0]
+    return token
   }
 
   @discardableResult
-  func finish(_ source: QuotaSource, _ token: Int, usage: CodexUsage?, error: String) -> Bool {
-    guard pending.remove(source) != nil else { return false }
+  func finish(_ source: QuotaSource, _ token: QuotaReadPermit, usage: CodexUsage?, error: String) -> Bool {
+    guard pending[source] === token else { return false }
+    pending[source] = nil
     defer {
       if retryAfterPending.remove(source) != nil && enabled(source) {
         due[source] = nil
         reschedule()
       }
     }
-    guard generations[source, default: 0] == token else { return false }
+    guard !token.cancelled else { return false }
     let now = Date()
     checked[source] = now
     guard let usage, usage.isCurrent(at: now), usage.windows.contains(where: {
@@ -267,7 +282,11 @@ private struct Schedule: Codable {
   }
 
   func changed(_ source: QuotaSource) {
-    generations[source, default: 0] += 1
+    pending[source]?.cancel()
+    if enabled(source) {
+      configure(source, enabled: false, minutes: interval(source))
+      return
+    }
     expires[source] = nil
     states[source] = "Tool selection changed"
     Dashboard.clearQuota(source)
@@ -331,7 +350,12 @@ private struct CollectionPanel: View {
       Text("Automatic limit checks").font(.title.bold())
       Text("Each switch starts the first check immediately. No prompts are sent. Checks continue with the dashboard closed and stop when you quit Ops Local.")
         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-      if !model.warning.isEmpty { Text(model.warning).foregroundStyle(.orange) }
+      if model.unsavedStop {
+        HStack {
+          Text("Unsaved off settings may resume on launch.").foregroundStyle(.orange)
+          Button("Retry saving off") { model.retryStop() }
+        }
+      } else if !model.warning.isEmpty { Text(model.warning).foregroundStyle(.orange) }
       ScrollView {
         VStack(spacing: 10) {
           ForEach(BackgroundCollection.sources) { source in row(source) }
@@ -394,6 +418,47 @@ extension BackgroundCollection {
                 ApprovedTool(command: "/a/codex", canonical: "/app/codex", explicitSelection: false)] {
       precondition(saved.approved(.codex, current: alt) == nil)
     }
+    let command = folder.appendingPathComponent("fixture")
+    let one = folder.appendingPathComponent("one")
+    let two = folder.appendingPathComponent("two")
+    try Data().write(to: one)
+    try Data().write(to: two)
+    try FileManager.default.createSymbolicLink(at: command, withDestinationURL: one)
+    let permit = saved.begin(.codex, canonical: command.resolvingSymlinksInPath().path)!
+    var launches = 0
+    try permit.launching(command) { launches += 1 }
+    try FileManager.default.removeItem(at: command)
+    try FileManager.default.createSymbolicLink(at: command, withDestinationURL: two)
+    _ = try? permit.launching(command) { launches += 1 }
+    saved.changed(.codex)
+    precondition(!saved.enabled(.codex) && permit.cancelled && launches == 1)
+    precondition(!saved.finish(.codex, permit, usage: reading, error: ""))
+    let revoked = QuotaReadPermit()
+    revoked.cancel()
+    _ = try? revoked.launching(command) { launches += 1 }
+    precondition(launches == 1 && (try? revoked.check()) == nil)
+    let running = QuotaReadPermit()
+    let child = try QuotaProcess(URL(fileURLWithPath: "/bin/cat"), [], timeout: 2, permit: running)
+    defer { child.stop() }
+    running.cancel()
+    do {
+      _ = try child.next()
+      preconditionFailure("Revoked helper read continued")
+    } catch is CancellationError {}
+    let config = folder.appendingPathComponent("collection.json")
+    saved.configure(.claude, enabled: true, minutes: 5)
+    let inflight = saved.begin(.claude)!
+    let previous = folder.appendingPathComponent("prior")
+    try FileManager.default.moveItem(at: config, to: previous)
+    try FileManager.default.createDirectory(at: config, withIntermediateDirectories: false)
+    saved.configure(.claude, enabled: false, minutes: 5)
+    precondition(inflight.cancelled && !saved.enabled(.claude) && saved.unsavedStop)
+    precondition(!saved.finish(.claude, inflight, usage: reading, error: ""))
+    try FileManager.default.removeItem(at: config)
+    try FileManager.default.moveItem(at: previous, to: config)
+    saved.retryStop()
+    precondition(!saved.unsavedStop && saved.dueSources(at: wake).isEmpty)
+    precondition(!BackgroundCollection(directory: folder).enabled(.claude))
     let value = try DuetPanelReader.weekly(["All models, Details: 0%", "Used 19% of your daily limit."])
     precondition(value == 0)
     let documented = try DuetPanelReader.weekly(["You’ve used 71% of your weekly limit."])

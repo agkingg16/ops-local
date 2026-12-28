@@ -26,20 +26,130 @@ final class History: @unchecked Sendable {
   private var lastCount = 0
   private var saveFailed = false
 
-  init(directory: URL, clock: @escaping () -> Int = { Int(Date().timeIntervalSince1970) }) {
+  private let monotonic: () -> Int
+
+  init(directory: URL,
+       monotonic: @escaping () -> Int = { Int(clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1_000_000_000) },
+       clock: @escaping () -> Int = { Int(Date().timeIntervalSince1970) }) {
     self.directory = directory
     self.clock = clock
+    self.monotonic = monotonic
   }
 
   enum Failure: LocalizedError {
-    case invalidRange, storage, unavailable
+    case invalidRange, invalidRetention, storage, unavailable
     var errorDescription: String? {
       switch self {
       case .invalidRange: return "Choose a range between one hour and 30 days."
+      case .invalidRetention: return "Choose unlimited history or 30, 90 or 365 days."
       case .storage: return "Couldn’t access the private history database."
       case .unavailable: return "History could not be saved. Live readings are still available."
       }
     }
+  }
+
+  // A missing policy means unlimited history, including upgrades from earlier builds.
+  static let retentionOptions = [0, 30, 90, 365]
+  private struct Policy {
+    let days: Int
+    let wall: Int
+    let uptime: Int
+
+    func stable(now: Int, ticks: Int) -> Bool {
+      now >= wall && ticks >= uptime && abs((now - wall) - (ticks - uptime)) <= 120
+    }
+  }
+
+  private var restartCandidate: Policy?
+
+  func retentionDays() throws -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return try database { try policy($0)?.days ?? 0 }
+  }
+
+  func retentionPaused() throws -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return try database { db in
+      guard let saved = try policy(db) else { return false }
+      return !saved.stable(now: clock(), ticks: monotonic())
+    }
+  }
+
+  // Confirmation is handled by the settings UI. No samples are removed here.
+  func setRetention(days: Int) throws {
+    guard Self.retentionOptions.contains(days) else { throw Failure.invalidRetention }
+    lock.lock()
+    defer { lock.unlock() }
+    try database { db in
+      if days == 0 {
+        try execute("DELETE FROM hardware_retention", db)
+      } else {
+        try savePolicy(Policy(days: days, wall: clock(), uptime: monotonic()), db)
+      }
+    }
+    restartCandidate = nil
+  }
+
+  private func policy(_ db: OpaquePointer) throws -> Policy? {
+    try statement("SELECT days, wall, uptime FROM hardware_retention WHERE id = 1", db) { stmt in
+      switch sqlite3_step(stmt) {
+      case SQLITE_DONE: return nil
+      case SQLITE_ROW:
+        let days = Int(sqlite3_column_int64(stmt, 0))
+        let wall = Int(sqlite3_column_int64(stmt, 1))
+        let uptime = Int(sqlite3_column_int64(stmt, 2))
+        guard days > 0, Self.retentionOptions.contains(days), wall > 0, uptime >= 0 else {
+          throw Failure.storage
+        }
+        return Policy(days: days, wall: wall, uptime: uptime)
+      default: throw Failure.storage
+      }
+    }
+  }
+
+  private func savePolicy(_ value: Policy, _ db: OpaquePointer) throws {
+    try statement("INSERT OR REPLACE INTO hardware_retention (id,days,wall,uptime) VALUES (1,?,?,?)", db) { stmt in
+      sqlite3_bind_int64(stmt, 1, Int64(value.days))
+      sqlite3_bind_int64(stmt, 2, Int64(value.wall))
+      sqlite3_bind_int64(stmt, 3, Int64(value.uptime))
+      guard sqlite3_step(stmt) == SQLITE_DONE else { throw Failure.storage }
+    }
+  }
+
+  private func expire(_ db: OpaquePointer, now: Int) throws {
+    guard let saved = try policy(db) else { return }
+    let ticks = monotonic()
+    let current = Policy(days: saved.days, wall: now, uptime: ticks)
+    if !saved.stable(now: now, ticks: ticks) {
+      // After a normal reboot the new uptime fits inside the wall-clock gap.
+      // Require five stable minutes. Rollback and larger unexplained jumps
+      // leave the trusted anchor untouched until correction or confirmation.
+      guard now >= saved.wall, now - saved.wall <= 7 * 86400, ticks <= now - saved.wall else {
+        restartCandidate = nil
+        return
+      }
+      guard let candidate = restartCandidate, candidate.stable(now: now, ticks: ticks) else {
+        // A forward jump during the same boot cannot reset uptime.
+        restartCandidate = ticks < saved.uptime ? current : nil
+        return
+      }
+      guard ticks - candidate.uptime >= 300 else { return }
+    }
+    restartCandidate = nil
+    let cutoff = now - saved.days * 86400
+    try statement("""
+      DELETE FROM samples WHERE minute IN (
+        SELECT minute FROM samples WHERE minute <= ? AND "at" < ?
+        ORDER BY minute LIMIT 1440
+      )
+      """, db) { stmt in
+      sqlite3_bind_int64(stmt, 1, Int64(cutoff / 60))
+      sqlite3_bind_int64(stmt, 2, Int64(cutoff))
+      guard sqlite3_step(stmt) == SQLITE_DONE else { throw Failure.storage }
+    }
+    try savePolicy(current, db)
   }
 
   /// The initial reading may lack rate deltas or sensor data. Allow a more
@@ -52,7 +162,7 @@ final class History: @unchecked Sendable {
     let now = clock()
     let minute = at / 60
     let oldest = now / 60 - Self.minutes + 1
-    guard minute >= oldest, at <= now + 1 else { return false }
+    guard minute >= oldest, at - 1 <= now else { return false }
     let values = Self.metrics.map { key -> Double? in
       guard let number = sample[key] as? NSNumber,
         CFGetTypeID(number) != CFBooleanGetTypeID(),
@@ -76,6 +186,9 @@ final class History: @unchecked Sendable {
             // Unbound parameters default to SQL NULL.
           }
           guard sqlite3_step(stmt) == SQLITE_DONE else { throw Failure.storage }
+        }
+        if sqlite3_changes(db) > 0, at <= now, now - at < 60 {
+          try expire(db, now: now)
         }
         try execute("COMMIT", db)
       }
@@ -195,12 +308,42 @@ final class History: @unchecked Sendable {
     return rows
   }
 
-  /// Exact inclusive seconds for date-based timelines and reports.
-  /// The caller computes calendar boundaries, including daylight-saving shifts.
-  func rows(from: Int, through: Int, keys: [String]) throws -> [Fields] {
+  /// Keep the Home tile's memory use independent of the number of samples.
+  /// Missing or invalid CPU values count toward coverage only. Zero is valid.
+  func cpuSummary(from: Int, through: Int) throws -> (mean: Double?, measured: Int, samples: Int) {
+    try Self.validateWindow(from: from, through: through)
+    lock.lock()
+    defer { lock.unlock() }
+    guard through <= clock() else { throw Failure.invalidRange }
+    return try database { db in
+      try statement("""
+        SELECT avg(reading), count(reading), count(*) FROM (
+          SELECT CASE WHEN cpu BETWEEN 0 AND 100 THEN cpu END AS reading
+          FROM samples WHERE minute BETWEEN ? AND ? AND "at" BETWEEN ? AND ?
+        )
+        """, db) { stmt in
+        sqlite3_bind_int64(stmt, 1, Int64(from / 60))
+        sqlite3_bind_int64(stmt, 2, Int64(through / 60))
+        sqlite3_bind_int64(stmt, 3, Int64(from))
+        sqlite3_bind_int64(stmt, 4, Int64(through))
+        guard sqlite3_step(stmt) == SQLITE_ROW else { throw Failure.storage }
+        let measured = Int(sqlite3_column_int64(stmt, 1))
+        let mean = measured == 0 ? nil : sqlite3_column_double(stmt, 0)
+        return (mean, measured, Int(sqlite3_column_int64(stmt, 2)))
+      }
+    }
+  }
+
+  private static func validateWindow(from: Int, through: Int) throws {
     guard from >= 0, through >= from, through - from < 31 * 86400 else {
       throw Failure.invalidRange
     }
+  }
+
+  /// Exact inclusive seconds for date-based timelines and reports.
+  /// The caller computes calendar boundaries, including daylight-saving shifts.
+  func rows(from: Int, through: Int, keys: [String]) throws -> [Fields] {
+    try Self.validateWindow(from: from, through: through)
     var output: [Fields] = []
     try eachRow(hours: 1, keys: keys, through: through, exactStart: from) { row, _ in
       output.append(row)
@@ -320,6 +463,12 @@ final class History: @unchecked Sendable {
         minute INTEGER PRIMARY KEY,
         "at" INTEGER NOT NULL,
         \(metrics.map { quoted($0) + " REAL" }.joined(separator: ","))
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS hardware_retention (
+        id INTEGER PRIMARY KEY CHECK(id = 1),
+        days INTEGER NOT NULL CHECK(days IN (30,90,365)),
+        wall INTEGER NOT NULL CHECK(wall > 0),
+        uptime INTEGER NOT NULL CHECK(uptime >= 0)
     ) STRICT
     """
   private static let upsert: String = {
@@ -339,9 +488,15 @@ final class History: @unchecked Sendable {
       attributes: [.posixPermissions: 0o700])
     // macOS abbreviates /private/var to /var in temporary URLs. Resolve
     // only the parent, since SQLite NOFOLLOW also checks ancestor links.
-    guard let real = realpath(directory.path, nil) else { throw Failure.storage }
-    defer { free(real) }
-    let path = String(cString: real) + "/history.sqlite3"
+    let path: String
+    if directory.path.hasPrefix("/.vol/") {
+      // Preserve a profile pinned by device and inode across directory renames.
+      path = directory.appendingPathComponent("history.sqlite3").path
+    } else {
+      guard let real = realpath(directory.path, nil) else { throw Failure.storage }
+      defer { free(real) }
+      path = String(cString: real) + "/history.sqlite3"
+    }
     // Create with a restrictive mode before SQLite can open a journal.
     let fd = Darwin.open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
     guard fd >= 0 else { throw Failure.storage }

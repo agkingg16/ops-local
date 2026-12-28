@@ -38,13 +38,15 @@ enum GeminiStatus {
 
   static func read(
     executable: URL? = nil, explicitSelection: Bool = false,
+    permit: QuotaReadPermit? = nil,
     completion: @escaping @MainActor @Sendable (Result<CodexUsage, GeminiError>) -> Void
   ) {
     DispatchQueue.global(qos: .utility).async {
       let result: Result<CodexUsage, GeminiError>
       do {
+        try permit?.check()
         guard let file = detect(executable: executable) else { throw GeminiError.missing }
-        result = .success(try fetch(file, explicitSelection: explicitSelection))
+        result = .success(try fetch(file, explicitSelection: explicitSelection, permit: permit))
       } catch {
         result = .failure(error as? GeminiError ?? .unavailable)
       }
@@ -52,13 +54,15 @@ enum GeminiStatus {
     }
   }
 
-  static func fetch(_ executable: URL, timeout: TimeInterval = 15, explicitSelection: Bool = false)
+  static func fetch(_ executable: URL, timeout: TimeInterval = 15, explicitSelection: Bool = false,
+                    permit: QuotaReadPermit? = nil)
     throws -> CodexUsage
   {
     let child: QuotaProcess
     do {
       child = try QuotaProcess(
-        executable, ["usage", "--json"], timeout: timeout, explicitSelection: explicitSelection)
+        executable, ["usage", "--json"], timeout: timeout, explicitSelection: explicitSelection,
+        permit: permit)
     } catch {
       throw GeminiError.launch
     }

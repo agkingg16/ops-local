@@ -89,6 +89,112 @@ enum CodexChecks {
     let start = Date()
     expect(.timedOut) { try CodexConnector.fetch(fake, timeout: 0.25) }
     precondition(Date().timeIntervalSince(start) < 2)
-    print("Codex synthetic detection, limits, RPC, errors and timeout checks passed")
+    // A second, independent check must survive cancellation of a wrapper.
+    let other = try QuotaProcess(URL(fileURLWithPath: "/bin/cat"), [], timeout: 8)
+    defer { other.stop() }
+    for wrapper in ["wait", "exit 0"] {
+      // The worker inherits ignored TERM and keeps stdout open. In the
+      // second case the coordinator is already a zombie at revocation.
+      try mock("""
+        trap '' TERM
+        /bin/sleep 6 &
+        worker=$!
+        trap - TERM
+        echo "$$ $worker"
+        \(wrapper)
+        """)
+      let permit = QuotaReadPermit()
+      let task = try QuotaProcess(fake, [], timeout: 3, permit: permit)
+      defer { task.stop() }
+      var ready = Data()
+      while !ready.contains(10), let part = try task.next() { ready.append(part) }
+      let pids = String(decoding: ready, as: UTF8.self).split(whereSeparator: { $0.isWhitespace })
+        .compactMap { pid_t($0) }
+      precondition(pids.count == 2 && pids.allSatisfy { $0 > 1 })
+      let leader = pids[0], worker = pids[1]
+      precondition(leader != getpgrp() && getpgid(worker) == leader)
+      if wrapper == "exit 0" {
+        var info = siginfo_t()
+        let by = DispatchTime.now() + .seconds(1)
+        repeat {
+          precondition(waitid(P_PID, id_t(leader), &info, WEXITED | WNOHANG | WNOWAIT) == 0)
+          if info.si_pid == leader { break }
+          usleep(10_000)
+        } while DispatchTime.now() < by
+        precondition(info.si_pid == leader)
+      }
+      permit.cancel()
+      do {
+        _ = try task.next()
+        fatalError("Cancelled wrapper continued reading")
+      } catch is CancellationError {}
+      task.stop()
+      let deadline = DispatchTime.now() + .seconds(1)
+      while kill(worker, 0) == 0 && DispatchTime.now() < deadline { usleep(10_000) }
+      for pid in pids {
+        precondition(kill(pid, 0) == -1 && errno == ESRCH, "Wrapper or worker survived")
+      }
+      try other.send("alive")
+      let echo = try other.next()
+      precondition(echo == Data("alive\n".utf8))
+    }
+    other.stop()
+
+    // Cancel after checkActive's permit check, immediately before write.
+    let revoke = QuotaReadPermit()
+    var writing = false
+    var checks = 0
+    let cat = URL(fileURLWithPath: "/bin/cat")
+    let gated = try QuotaProcess(cat, [], timeout: 2, permit: revoke) {
+      if writing {
+        checks += 1
+        if checks == 2 { revoke.cancel() }
+      }
+    }
+    defer { gated.stop() }
+    writing = true
+    do {
+      try gated.send("must not reach the helper")
+      fatalError("Write crossed revocation")
+    } catch is CancellationError {}
+    precondition(checks == 2)
+    gated.stop()
+
+    // Quit must also stop workers without a quota permit (Ask), while
+    // preserving each worker's exclusive ownership of its child.
+    try mock("trap '' TERM\necho $$\nexec /bin/sleep 8")
+    let workers = DispatchGroup()
+    let started = DispatchGroup()
+    for permit: QuotaReadPermit? in [nil, QuotaReadPermit()] {
+      started.enter()
+      workers.enter()
+      DispatchQueue.global().async {
+        defer { workers.leave() }
+        let task = try! QuotaProcess(fake, [], timeout: 5, permit: permit)
+        defer { task.stop() }
+        let ready = try! task.next()!
+        let pid = pid_t(String(decoding: ready, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))!
+        precondition(pid > 1 && getpgid(pid) == pid)
+        started.leave()
+        do {
+          _ = try task.next()
+          fatalError("Worker did not observe shutdown")
+        } catch is CancellationError {
+          task.stop()
+          precondition(kill(pid, 0) == -1 && errno == ESRCH)
+        } catch { fatalError("Unexpected shutdown error") }
+      }
+    }
+    precondition(started.wait(timeout: .now() + .seconds(3)) == .success)
+    let quitting = DispatchTime.now()
+    precondition(QuotaProcess.shutdown())
+    precondition(DispatchTime.now() < quitting + .seconds(2))
+    precondition(workers.wait(timeout: .now() + .seconds(1)) == .success)
+    do {
+      let unexpected = try QuotaProcess(cat, [], timeout: 1)
+      unexpected.stop()
+      fatalError("Launch after shutdown")
+    } catch is CancellationError {}
+    print("Codex synthetic detection, limits, RPC, timeout, isolated cancellation, write revocation and quit passed")
   }
 }

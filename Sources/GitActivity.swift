@@ -78,6 +78,34 @@ private enum GitFolders {
   }
 }
 
+// Every entry point uses the same gate for this running profile. Revoke
+// before touching disk so a failed Forget cannot leave an old selection
+// readable by Home, Timeline, or an automatic report.
+final class GitReadGate: @unchecked Sendable {
+  static let shared = GitReadGate()
+  private let lock = NSLock()
+  private var generation = 0
+  private var paused = false
+
+  struct Permit: Sendable {
+    fileprivate let gate: GitReadGate
+    fileprivate let generation: Int
+    private var valid: Bool { !gate.paused && gate.generation == generation && !Task.isCancelled }
+    var active: Bool { gate.lock.withLock { valid } }
+
+    func launch(_ action: () throws -> Void) throws {
+      try gate.lock.withLock {
+        guard valid else { throw CancellationError() }
+        try action()
+      }
+    }
+  }
+
+  func permit() -> Permit { lock.withLock { Permit(gate: self, generation: generation) } }
+  func pause() { lock.withLock { generation &+= 1; paused = true } }
+  func resume() { lock.withLock { generation &+= 1; paused = false } }
+}
+
 // Invoke only Apple Git directly. Avoid the developer-tools install prompt,
 // pager, credential helpers, hooks, remote transports and lazy object fetches.
 private enum GitReader {
@@ -92,7 +120,7 @@ private enum GitReader {
     return nil
   }
 
-  static func run(_ executable: String, _ args: [String], deadline: ContinuousClock.Instant) -> Data? {
+  static func run(_ executable: String, _ args: [String], deadline: ContinuousClock.Instant, permit: GitReadGate.Permit) -> Data? {
     guard ContinuousClock.now < deadline else { return nil }
     let task = Process()
     task.executableURL = URL(fileURLWithPath: executable)
@@ -111,12 +139,12 @@ private enum GitReader {
     task.standardOutput = output
     let fd = output.fileHandleForReading.fileDescriptor
     guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { return nil }
-    do { try task.run() } catch { return nil }
+    do { try permit.launch { try task.run() } } catch { return nil }
     defer {
       if task.isRunning { task.terminate() }
     }
     var data = Data(), chunk = [UInt8](repeating: 0, count: 16384)
-    while ContinuousClock.now < deadline && !Task.isCancelled {
+    while ContinuousClock.now < deadline && permit.active {
       let n = Darwin.read(fd, &chunk, chunk.count)
       if n > 0 {
         guard n <= 1_048_576 - data.count else { return nil }
@@ -147,15 +175,16 @@ private enum GitReader {
     return result
   }
 
-  static func read(_ path: String, start: Int, end: Int, deadline: ContinuousClock.Instant) -> [Int: Int]? {
-    guard let tool, GitFolders.valid(path), ContinuousClock.now < deadline else { return nil }
+  static func read(_ path: String, start: Int, end: Int, deadline: ContinuousClock.Instant,
+                   permit: GitReadGate.Permit) -> [Int: Int]? {
+    guard permit.active, let tool, GitFolders.valid(path), ContinuousClock.now < deadline else { return nil }
     let args = ["--no-pager", "--no-optional-locks", "--no-replace-objects", "--git-dir=" + path + "/.git",
                 "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
                 "-c", "log.showSignature=false", "-c", "gc.auto=0", "-c", "protocol.allow=never",
                 "-c", "credential.helper=", "-c", "core.askPass=/usr/bin/false",
                 "log", "--no-ext-diff", "--no-textconv", "--branches", "--no-notes", "--no-patch", "--no-show-signature", "--no-decorate",
                 "--no-color", "--format=%ct", "--max-count=\(maximum + 1)", "--since-as-filter=@\(start)", "--until=@\(end - 1)", "--"]
-    guard let data = run(tool, args, deadline: deadline), ContinuousClock.now < deadline else { return nil }
+    guard let data = run(tool, args, deadline: deadline, permit: permit), permit.active, ContinuousClock.now < deadline else { return nil }
     return parse(data, start: start, end: end)
   }
 }
@@ -177,23 +206,23 @@ private struct GitSummary: Sendable {
 
 private actor GitScan {
   static let shared = GitScan()
-  func scan(_ folder: URL, from: Date, to: Date) -> GitSummary {
-    guard from.timeIntervalSince1970 >= 0, to.timeIntervalSince1970 <= 253402300799,
+  func scan(_ folder: URL, from: Date, to: Date, permit: GitReadGate.Permit) -> GitSummary {
+    guard permit.active, from.timeIntervalSince1970 >= 0, to.timeIntervalSince1970 <= 253402300799,
       from < to, to.timeIntervalSince(from) <= 32 * 86400,
       let paths = try? GitFolders.load(folder) else { return GitSummary(invalid: true) }
     let start = Int(ceil(from.timeIntervalSince1970)), end = Int(ceil(to.timeIntervalSince1970))
     var summary = GitSummary(paths: paths)
     let limit = ContinuousClock.now + .seconds(12)
     for path in paths {
-      guard !Task.isCancelled, ContinuousClock.now < limit,
+      guard permit.active, ContinuousClock.now < limit,
         (try? GitFolders.load(folder)) == paths else { break }
       let deadline = min(limit, ContinuousClock.now + .seconds(4))
-      if let counts = GitReader.read(path, start: start, end: end, deadline: deadline) {
+      if let counts = GitReader.read(path, start: start, end: end, deadline: deadline, permit: permit) {
         summary.entries[path] = counts
       }
     }
     // Never return an in-flight read after a user forgets a repository.
-    guard (try? GitFolders.load(folder)) == paths else { return GitSummary(invalid: true) }
+    guard permit.active, (try? GitFolders.load(folder)) == paths else { return GitSummary(invalid: true) }
     return summary
   }
 }
@@ -206,7 +235,19 @@ private actor GitScan {
   private var reader: Task<Void, Never>?
   private var generation = 0
 
+  private let folder: URL
+  private let gate: GitReadGate
+  private enum Removal { case all, one(String) }
+  @Published private var pending: Removal?
+  var needsRetry: Bool { pending != nil }
+
+  init(folder: URL = liveState, gate: GitReadGate = .shared) {
+    self.folder = folder
+    self.gate = gate
+  }
+
   func refresh() {
+    guard !needsRetry else { return }
     generation += 1
     let token = generation
     reader?.cancel()
@@ -215,9 +256,10 @@ private actor GitScan {
     // Align the seven rolling 24-hour intervals to complete minutes.
     let now = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970 / 60) * 60)
     end = now
-    summary = GitSummary(paths: (try? GitFolders.load(liveState)) ?? [])
+    summary = GitSummary(paths: (try? GitFolders.load(folder)) ?? [])
+    let permit = gate.permit()
     reader = Task {
-      let response = await GitScan.shared.scan(liveState, from: now.addingTimeInterval(-7 * 86400), to: now)
+      let response = await GitScan.shared.scan(folder, from: now.addingTimeInterval(-7 * 86400), to: now, permit: permit)
       guard generation == token else { return }
       summary = response
       busy = false
@@ -229,6 +271,7 @@ private actor GitScan {
   }
 
   func choose() {
+    guard !needsRetry else { return }
     let picker = NSOpenPanel()
     picker.canChooseDirectories = true
     picker.canChooseFiles = false
@@ -242,7 +285,7 @@ private actor GitScan {
       issue = "Choose an owned, non-shallow repository root with a local .git directory. Linked worktrees aren’t supported."
       return
     }
-    guard let paths = try? GitFolders.load(liveState) else { issue = "Saved list unavailable."; return }
+    guard let paths = try? GitFolders.load(folder) else { issue = "Saved list unavailable."; return }
     // A case-insensitive volume may resolve two spellings to the same directory.
     var candidate = stat()
     guard lstat(path, &candidate) == 0 else { issue = "The chosen folder is unavailable."; return }
@@ -251,22 +294,52 @@ private actor GitScan {
       return existing == path || (lstat(existing, &item) == 0
         && item.st_dev == candidate.st_dev && item.st_ino == candidate.st_ino)
     }) else { issue = "That folder is already selected."; return }
-    replace(paths + [path])
+    do {
+      try GitFolders.save(paths + [path], in: folder)
+      gate.resume() // Invalidate scans of the previous selection on addition too.
+      changed()
+    } catch { issue = "Couldn’t save the repository list. Your previous choices are unchanged." }
   }
 
-  func reset() { replace([]) }
+  private func changed() {
+    NotificationCenter.default.post(name: Notification.Name("opsLocalGitSelectionChanged"), object: nil)
+    refresh()
+  }
+
+  func reset() { revoke(.all) }
 
   func forget(_ path: String) {
-    guard let paths = try? GitFolders.load(liveState) else { issue = "Saved list unavailable."; return }
-    replace(paths.filter { $0 != path })
+    guard !needsRetry else { return }
+    revoke(.one(path))
   }
 
-  private func replace(_ paths: [String]) {
+  private func revoke(_ removal: Removal) {
+    gate.pause()
+    generation += 1
+    reader?.cancel()
+    reader = nil
+    busy = false
+    summary = GitSummary(invalid: true)
+    pending = removal
+    retryStop()
+  }
+
+  func retryStop() {
+    guard let pending else { return }
     do {
-      try GitFolders.save(paths, in: liveState)
-      NotificationCenter.default.post(name: Notification.Name("opsLocalGitSelectionChanged"), object: nil)
-      refresh()
-    } catch { issue = "Couldn’t save the repository list. Your previous choices are unchanged." }
+      // Re-read before retrying so we never restore a stale selection.
+      let next: [String]
+      switch pending {
+      case .all: next = []
+      case .one(let path): next = try GitFolders.load(folder).filter { $0 != path }
+      }
+      try GitFolders.save(next, in: folder)
+      self.pending = nil
+      gate.resume()
+    } catch {
+      issue = "All Git reads are paused for this session. Couldn’t save the removal. Retry before quitting or the previous selection may resume."
+    }
+    changed()
   }
 }
 
@@ -338,7 +411,7 @@ private struct GitPanel: View {
         Text("Git activity").font(.largeTitle.bold())
         Spacer()
         if model.busy { ProgressView().controlSize(.small) }
-        Button("Refresh") { model.refresh() }.disabled(model.busy)
+        Button("Refresh") { model.refresh() }.disabled(model.busy || model.needsRetry)
         Button("Add repository…") { model.choose() }.buttonStyle(.borderedProminent)
           .disabled(model.summary.invalid || counts.repositories >= GitFolders.limit || model.busy)
       }
@@ -346,6 +419,9 @@ private struct GitPanel: View {
         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       if let issue = model.issue {
         Text(issue).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+      }
+      if model.needsRetry {
+        Button("Retry saving removal") { model.retryStop() }
       }
       if model.summary.invalid {
         Button("Reset saved selection…") { confirmReset = true }
@@ -375,8 +451,8 @@ private struct GitPanel: View {
 }
 
 enum GitActivity {
-  nonisolated static func counts(from: Date, to: Date) async -> GitActivityCounts {
-    await GitScan.shared.scan(liveState, from: from, to: to).counts
+  nonisolated static func counts(from: Date, to: Date, permit: GitReadGate.Permit = GitReadGate.shared.permit()) async -> GitActivityCounts {
+    await GitScan.shared.scan(liveState, from: from, to: to, permit: permit).counts
   }
 
   @MainActor private static var panel: NSWindow?
@@ -437,7 +513,33 @@ enum GitActivity {
       precondition(GitFolders.valid(repo.resolvingSymlinksInPath().path))
       try Data().write(to: dotGit.appendingPathComponent("shallow"))
       precondition(!GitFolders.valid(repo.resolvingSymlinksInPath().path))
-      let model = GitSelection()
+      let gate = GitReadGate()
+      let model = GitSelection(folder: root, gate: gate)
+      let fs = FileManager.default
+      let saved = root.appendingPathComponent("saved")
+      for reset in [false, true] {
+        try GitFolders.save([selected, selected + "/other"], in: root)
+        let original = gate.permit()
+        model.refresh()
+        precondition(model.busy && original.active)
+        try fs.moveItem(at: file, to: saved)
+        try fs.createDirectory(at: file, withIntermediateDirectories: false)
+        if reset { model.reset() } else { model.forget(selected) }
+        precondition(!original.active && !model.busy && model.needsRetry && model.summary.invalid)
+        let during = gate.permit()
+        try fs.removeItem(at: file)
+        try fs.moveItem(at: saved, to: file)
+        model.refresh()
+        precondition(!model.busy && !during.active && !gate.permit().active)
+        do {
+          try during.launch { preconditionFailure("Launched after opt-out") }
+          preconditionFailure("Missing cancellation")
+        } catch is CancellationError {}
+        model.retryStop()
+        let remaining = try GitFolders.load(root)
+        precondition(remaining == (reset ? [] : [selected + "/other"]))
+        precondition(!model.needsRetry && gate.permit().active && !original.active && !during.active)
+      }
       model.summary = GitSummary(entries: [selected: [1: 2]], paths: [selected])
       let host = NSHostingView(rootView: GitPanel(model: model))
       host.sizingOptions = []

@@ -44,7 +44,7 @@ import SwiftUI
     if window == nil {
       let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 530, height: 570),
         styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-      panel.title = "Diagnostics · Ops Local"
+      panel.title = profileName.map { "Diagnostics · \($0)" } ?? "Diagnostics · Ops Local"
       panel.isRestorable = false
       panel.isReleasedWhenClosed = false
       let host = NSHostingView(rootView: DiagnosticView(state: self))
@@ -60,10 +60,41 @@ import SwiftUI
   }
 }
 
+// Only render the collectors’ in-memory summaries. No scanning or permission prompts.
+@MainActor private struct CollectorOverview: View {
+  let activity: String
+  let workflow: String
+  let sessions: String
+
+  private func row(_ title: String, _ status: String, open: @escaping () -> Void) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 12) {
+      VStack(alignment: .leading, spacing: 2) {
+        Text(title)
+        Text(status).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      }.accessibilityElement(children: .combine)
+      Spacer(minLength: 0)
+      Button("Manage…", action: open).accessibilityLabel("Manage \(title)")
+    }
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Text("Activity collection").font(.headline).accessibilityAddTraits(.isHeader)
+      row("App activity", activity) { AppActivity.show() }
+      row("Workflow results", workflow) { WorkflowResults.show() }
+      row("Session activity", sessions) { UsageMetadata.show() }
+    }
+  }
+}
+
 private struct DiagnosticView: View {
   @ObservedObject var state: Diagnostics
   @ObservedObject var checks = BackgroundCollection.shared
   @ObservedObject var connections = Connections.shared
+  @State private var installed = Set<String>()
+  private func inspectTools() {
+    installed = Set(LocalTool.allCases.filter { connections.executable($0) != nil }.map(\.rawValue))
+  }
 
   var body: some View {
     TimelineView(.periodic(from: .now, by: 2)) { _ in
@@ -99,6 +130,10 @@ private struct DiagnosticView: View {
             Text("Recorder responding · no errors reported this session")
           }
           Divider()
+          CollectorOverview(activity: AppActivity.healthSummary(),
+                            workflow: WorkflowResults.healthSummary(),
+                            sessions: UsageMetadata.healthSummary())
+          Divider()
           HStack {
             Text("Automatic limits").font(.headline)
             Spacer()
@@ -113,13 +148,19 @@ private struct DiagnosticView: View {
             }
           }
           Divider()
-          Text("Optional AI tools").font(.headline)
+          HStack {
+            Text("Optional AI tools").font(.headline)
+            Spacer()
+            Button("Check files", action: inspectTools)
+          }
+          .onAppear(perform: inspectTools)
+          .onChange(of: connections.paths) { inspectTools() }
           ForEach(LocalTool.allCases, id: \.rawValue) { tool in
             HStack {
               Text(tool.name)
               Spacer()
               Text(connections.unreadable ? "Settings unreadable" :
-                connections.executable(tool) == nil ? "Not found" : "Installed").foregroundStyle(.secondary)
+                installed.contains(tool.rawValue) ? "Installed" : "Not found").foregroundStyle(.secondary)
             }
           }
           Text("This checks files on this Mac only. Sign-in and account limits are checked separately.")
@@ -133,6 +174,13 @@ private struct DiagnosticView: View {
 #if OPS_TEST
 extension Diagnostics {
   static func check() {
+    // At the minimum panel width, a long error must expand the row without clipping.
+    func height(_ status: String) -> CGFloat {
+      let overview = CollectorOverview(activity: "Off", workflow: "Enabled", sessions: status)
+      return NSHostingView(rootView: overview.frame(width: 440)).fittingSize.height
+    }
+    let normal = height("Off")
+    precondition(normal > 0 && height(String(repeating: "Incomplete check. ", count: 10)) > normal)
     let test = Diagnostics()
     let now = Date(timeIntervalSince1970: 100)
     test.update(["at": 99, "sensors_at": 101, "cpu_temp_c": 50])

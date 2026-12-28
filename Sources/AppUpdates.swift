@@ -79,11 +79,13 @@ private final class UpdateTransport: NSObject, URLSessionTaskDelegate {
     var request = URLRequest(url: endpoint)
     request.setValue("OpsLocal-UpdateCheck", forHTTPHeaderField: "User-Agent")
     request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+    try Task.checkCancellation()
     let (stream, response) = try await session.bytes(for: request)
     guard let http = response as? HTTPURLResponse, http.url == endpoint,
           http.statusCode == 200, http.expectedContentLength <= 524_288 else { throw URLError(.badServerResponse) }
     var bytes = Data()
     for try await byte in stream {
+      if bytes.count % 4096 == 0 { try Task.checkCancellation() }
       guard bytes.count < 524_288 else { throw URLError(.dataLengthExceedsMaximum) }
       bytes.append(byte)
     }
@@ -153,9 +155,15 @@ private struct UpdateSettings: Codable {
   }
 
   static func load(_ file: URL) -> Self {
-    guard let meta = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-          meta.isRegularFile == true, meta.isSymbolicLink != true, (meta.fileSize ?? 4097) <= 4096,
-          let data = try? Data(contentsOf: file),
+    let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    guard fd >= 0 else { return Self() }
+    defer { close(fd) }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_nlink == 1,
+          info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o077 == 0,
+          (1...4096).contains(info.st_size),
+          let data = try? FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: 4096),
+          data.count == info.st_size,
           let saved = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
     return saved
   }
@@ -173,6 +181,7 @@ final class AppUpdates: ObservableObject {
   @Published fileprivate var update: UpdateVersion?
   @Published fileprivate var status = "No release check this session."
   @Published fileprivate var storageWarning = false
+  @Published fileprivate private(set) var unsavedStop = false
   @Published fileprivate var busy = false
   @Published fileprivate var verification = ""
 
@@ -193,6 +202,7 @@ final class AppUpdates: ObservableObject {
       try JSONEncoder().encode(next).write(to: file, options: .atomic)
       settings = next
       storageWarning = false
+      unsavedStop = false
     } catch { storageWarning = true }
   }
 
@@ -209,12 +219,17 @@ final class AppUpdates: ObservableObject {
   fileprivate func configure(_ value: Bool) {
     var next = settings
     next.enabled = value
-    store(next)
-    if enabled { start() }
-    else {
+    if !value {
+      // Revocation takes effect even when the disk is full. The retry only
+      // persists the off state and never initiates an update request.
       timer?.invalidate()
       timer = nil
+      poll?.cancel()
+      settings = next
     }
+    store(next)
+    if !value { unsavedStop = storageWarning }
+    if enabled { start() }
   }
 
   func show() { present(activate: true) }
@@ -249,7 +264,9 @@ final class AppUpdates: ObservableObject {
     poll = Task {
       defer { busy = false; poll = nil }
       do {
+        try Task.checkCancellation()
         let release = try await UpdateTransport.latest()
+        try Task.checkCancellation()
         guard release > installed else {
           status = release == installed ? "You’re up to date." : "This build is newer than the latest release."
           return
@@ -263,6 +280,7 @@ final class AppUpdates: ObservableObject {
           if automatic { present(activate: false) }
         }
       } catch {
+        if Task.isCancelled { status = "Update check canceled."; return }
         status = "Couldn’t confirm the latest release. Check your connection or try later."
       }
     }
@@ -331,7 +349,27 @@ final class AppUpdates: ObservableObject {
     precondition(!model.enabled)
     model.configure(true)
     precondition(AppUpdates(profile: dir).enabled)
+    let fs = FileManager.default
+    let previous = dir.appendingPathComponent("previous")
+    try! fs.linkItem(at: model.file, to: previous)
+    precondition(!AppUpdates(profile: dir).enabled)
+    try! fs.removeItem(at: previous)
+    try! fs.setAttributes([.posixPermissions: 0o644], ofItemAtPath: model.file.path)
+    precondition(!AppUpdates(profile: dir).enabled)
+    try! fs.setAttributes([.posixPermissions: 0o600], ofItemAtPath: model.file.path)
+    try! fs.moveItem(at: model.file, to: previous)
+    try! fs.createSymbolicLink(at: model.file, withDestinationURL: previous)
+    precondition(!AppUpdates(profile: dir).enabled)
+    try! fs.removeItem(at: model.file)
+    try! fs.createDirectory(at: model.file, withIntermediateDirectories: false)
+    let pending = Task<Void, Never> {}
+    model.poll = pending
     model.configure(false)
+    precondition(pending.isCancelled && !model.enabled && model.unsavedStop)
+    try! fs.removeItem(at: model.file)
+    try! fs.moveItem(at: previous, to: model.file)
+    model.configure(false)
+    precondition(!model.unsavedStop && !model.enabled && model.timer == nil)
     precondition(!AppUpdates(profile: dir).enabled)
     let now = Date()
     let settings = UpdateSettings(enabled: true, lastAttempt: now)
@@ -353,10 +391,15 @@ private struct UpdatePanel: View {
       Label("Ops Local \(model.version)", systemImage: "arrow.down.app").font(.title2.bold())
       Toggle("Automatically check for updates once a day",
              isOn: Binding(get: { model.enabled }, set: model.configure))
-        .disabled(model.busy)
+        .disabled(model.busy && !model.enabled)
       Text("Checks contact GitHub for public release metadata while Ops Local runs. Hardware readings and profile information stay on this Mac.")
         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-      if model.storageWarning {
+      if model.unsavedStop {
+        HStack {
+          Text("Off for this session. Saved checks may resume on launch.").foregroundStyle(.orange)
+          Button("Retry saving off") { model.configure(false) }
+        }
+      } else if model.storageWarning {
         Text("Couldn’t save this change. The previous setting remains active.").foregroundStyle(.orange)
       }
       Divider()

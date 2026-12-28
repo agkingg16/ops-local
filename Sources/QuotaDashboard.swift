@@ -145,6 +145,25 @@ private enum PillInk: String, Codable, CaseIterable {
   }
 }
 
+// Small symbols and thin arcs need stronger contrast than the default
+// light appearance accent colors. Keep each selected hue in both schemes.
+private extension PillInk {
+  func gaugeColor(_ scheme: ColorScheme) -> Color {
+    let pair: (light: Int, dark: Int)
+    switch self {
+    case .blue: pair = (0x0057B7, 0x70BCFF)
+    case .violet: pair = (0x7232AC, 0xC79AFF)
+    case .orange: pair = (0x9C4700, 0xFFAF57)
+    case .pink: pair = (0xAC1759, 0xFF88B5)
+    case .green: pair = (0x14682F, 0x69DD87)
+    case .teal: pair = (0x006364, 0x53D7D8)
+    }
+    let rgb = scheme == .dark ? pair.dark : pair.light
+    return Color(.sRGB, red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255,
+                 blue: Double(rgb & 255) / 255)
+  }
+}
+
 private extension QuotaSource {
   var symbol: String {
     switch self {
@@ -177,6 +196,7 @@ private struct PillDesign: Codable, Equatable {
   var mode = PillMode.compact
   var theme = PillTheme.system
   var colors: [String: PillInk] = [:]
+  var windows: [String: Limit] = [:]
   var remaining = false
   var floating = true
   var opacity = 95
@@ -185,7 +205,7 @@ private struct PillDesign: Codable, Equatable {
   init() {}
 
   private enum CodingKeys: String, CodingKey {
-    case order, mode, theme, colors, remaining, floating, opacity, warning, origin
+    case order, mode, theme, colors, windows, remaining, floating, opacity, warning, origin
   }
 
   // Migrate missing appearance fields while still rejecting corrupt values.
@@ -196,6 +216,7 @@ private struct PillDesign: Codable, Equatable {
     if box.contains(.mode) { mode = try box.decode(PillMode.self, forKey: .mode) }
     if box.contains(.theme) { theme = try box.decode(PillTheme.self, forKey: .theme) }
     if box.contains(.colors) { colors = try box.decode([String:PillInk].self, forKey: .colors) }
+    if box.contains(.windows) { windows = try box.decode([String:Limit].self, forKey: .windows) }
     if box.contains(.remaining) { remaining = try box.decode(Bool.self, forKey: .remaining) }
     if box.contains(.floating) { floating = try box.decode(Bool.self, forKey: .floating) }
     if box.contains(.opacity) { opacity = try box.decode(Int.self, forKey: .opacity) }
@@ -206,6 +227,10 @@ private struct PillDesign: Codable, Equatable {
   var valid: Bool {
     !order.isEmpty && Set(order).count == order.count && (60...100).contains(opacity)
       && (1...100).contains(warning) && colors.keys.allSatisfy { QuotaSource(rawValue: $0) != nil }
+      && windows.allSatisfy { key, limit in
+        guard let source = QuotaSource(rawValue: key) else { return false }
+        return source != .duet || limit == .week
+      }
       && (origin.map { $0.x.isFinite && $0.y.isFinite && abs($0.x) < 100000 && abs($0.y) < 100000 } ?? true)
   }
   func ink(_ source: QuotaSource) -> PillInk { colors[source.rawValue] ?? source.defaultInk }
@@ -270,6 +295,22 @@ private extension QuotaModel {
       history.rows.contains { $0.limit == value }
     }
   }
+  func limit(for source: QuotaSource) -> Limit {
+    style.windows[source.rawValue] ?? settings.limit
+  }
+  var sharedPillLimit: Limit? {
+    guard let first = style.order.first else { return nil }
+    let common = limit(for: first)
+    return style.order.allSatisfy { limit(for: $0) == common } ? common : nil
+  }
+  func choices(for source: QuotaSource) -> [Limit] {
+    if source == .duet { return [.week] }
+    return Limit.allCases.filter { limit in
+      limit == .short || limit == .week || style.windows[source.rawValue] == limit ||
+      current[source]?.contains(where: { $0.limit == limit }) == true ||
+      history.rows.contains { $0.provider == source && $0.limit == limit }
+    }
+  }
   var sources: [QuotaSource] {
     style.order + QuotaSource.allCases.filter {
       !style.order.contains($0) && ($0 != .duet || failed.contains($0) || current[$0] != nil || history.rows.contains { $0.provider == .duet })
@@ -285,18 +326,29 @@ private extension QuotaModel {
   func unavailable(_ source: QuotaSource) -> String {
     if disconnected.contains(source) { return "Disconnected" }
     if failed.contains(source) { return "Check failed" }
-    if let old = current[source]?.first(where: { $0.limit == settings.limit }) {
+    if clockError.contains(source) { return "Check clock" }
+    if let old = current[source]?.first(where: { $0.limit == limit(for: source) }) {
       if let reset = old.reset, reset <= now { return "Reset due" }
       return old.at > now ? "Check clock" : "Stale"
     }
-    if source == .duet && settings.limit != .week { return "Weekly only" }
+    if source == .duet && limit(for: source) != .week { return "Weekly only" }
     return current[source] == nil ? "No reading" : "Unavailable"
   }
   func currentInk(_ source: QuotaSource) -> PillInk? {
     latest(source) == nil ? nil : style.ink(source)
   }
+  func pillSummary(_ source: QuotaSource) -> String {
+    let window = limit(for: source).title
+    guard let reading = latest(source) else { return window + ", " + unavailable(source) }
+    let value = style.remaining ? quotaValue(100 - reading.percent) + " left" : quotaValue(reading.percent) + " used"
+    let warning = reading.percent >= Double(style.warning) ? ", usage warning" : ""
+    var spoken = window + ", " + value + warning + ", " + reading.countdown(now)
+    spoken += ", read " + reading.at.formatted(date: .abbreviated, time: .shortened)
+    if let pace = reading.pace(now) { spoken += ". " + pace }
+    return spoken
+  }
   func details(_ source: QuotaSource) -> String {
-    var result = [source.caption, settings.limit.title]
+    var result = [source.caption, limit(for: source).title]
     if let reading = latest(source) {
       result.append("\(quotaValue(reading.percent)) used · \(quotaValue(100 - reading.percent)) left")
       result.append(reading.countdown(now))
@@ -342,6 +394,7 @@ private final class QuotaModel: ObservableObject {
   @Published private(set) var settings = QuotaSettings()
   @Published private(set) var current = [QuotaSource: [Observation]]()
   @Published private(set) var failed = Set<QuotaSource>()
+  @Published private(set) var clockError = Set<QuotaSource>()
   @Published private(set) var disconnected = Set<QuotaSource>()
   @Published var focus: QuotaSource?
   @Published private(set) var focusRequest = 0
@@ -419,6 +472,8 @@ private final class QuotaModel: ObservableObject {
   func clearSaved() {
     guard !settings.history else { return }
     history = QuotaHistory()
+    // Drop timeline snapshots immediately, even if the disk operation fails.
+    NotificationCenter.default.post(name: Notification.Name("opsLocalQuotaHistoryCleared"), object: nil)
     do {
       try JSONEncoder().encode(settings).write(to: config, options: .atomic)
     } catch {
@@ -447,6 +502,8 @@ private final class QuotaModel: ObservableObject {
   func record(_ source: QuotaSource, _ usage: CodexUsage, at stamp: Date = Date()) {
     now = stamp
     let points = Observation.read(source, usage: usage, now: now)
+    if usage.observedAt > now { clockError.insert(source) }
+    else { clockError.remove(source) }
     current[source] = points
     failed.remove(source)
     disconnected.remove(source)
@@ -455,6 +512,7 @@ private final class QuotaModel: ObservableObject {
 
   func invalidate(_ source: QuotaSource, disconnected disabled: Bool = false) {
     now = Date()
+    clockError.remove(source)
     current[source] = nil
     if disabled {
       failed.remove(source)
@@ -485,7 +543,7 @@ private final class QuotaModel: ObservableObject {
   }
 
   func latest(_ source: QuotaSource) -> Observation? {
-    current[source]?.first { $0.limit == settings.limit && $0.current(now) }
+    current[source]?.first { $0.limit == limit(for: source) && $0.current(now) }
   }
 }
 
@@ -535,12 +593,15 @@ private struct QuotaPanel: View {
   @State private var confirmDisable = false
 
   private func provider(_ source: QuotaSource) -> some View {
-    let values = model.history.peaks(source, limit: model.settings.limit, period: model.period, now: model.now)
+    let limit = model.limit(for: source)
+    let values = model.history.peaks(source, limit: limit, period: model.period, now: model.now)
     let present = values.compactMap { $0 }
     return VStack(alignment: .leading, spacing: 7) {
       HStack {
         Circle().fill(model.currentInk(source)?.color ?? Color.secondary).frame(width: 9, height: 9).accessibilityHidden(true)
         Text(source.caption).font(.headline)
+        Text(limit.abbreviation).font(.caption).foregroundStyle(.secondary)
+          .accessibilityLabel(limit.title + " limit")
         Spacer()
         if let point = model.latest(source) {
           if point.percent >= Double(model.style.warning) {
@@ -568,7 +629,7 @@ private struct QuotaPanel: View {
       }
       if model.settings.history {
         if let peak = present.max() {
-          QuotaChart(limit: model.settings.limit, source: source, values: values, now: model.now, period: model.period)
+          QuotaChart(limit: limit, source: source, values: values, now: model.now, period: model.period)
           HStack {
             Text("Observed peak \(quotaValue(peak))")
             Spacer()
@@ -595,11 +656,11 @@ private struct QuotaPanel: View {
         })).toggleStyle(.switch)
       }
       HStack {
-        Picker("Limit", selection: Binding(get: { model.settings.limit }, set: { choice in
+        Picker("Default limit", selection: Binding(get: { model.settings.limit }, set: { choice in
           model.change { $0.limit = choice }
         })) {
           ForEach(model.limits, id: \.self) { value in Text(value.title).tag(value) }
-        }.pickerStyle(.menu).frame(width: 176)
+        }.pickerStyle(.menu).frame(width: 200)
         Spacer()
         if model.settings.history {
           Picker("Period", selection: $model.period) {
@@ -681,7 +742,11 @@ private struct GaugeButton: View {
   @State private var hover = false
   private var reading: Observation? { model.latest(source) }
   private var warning: Bool { (reading?.percent ?? -1) >= Double(model.style.warning) }
-  private var ink: Color { model.currentInk(source)?.color ?? Color.secondary }
+  @Environment(\.colorScheme) private var scheme
+  private var ink: Color { model.currentInk(source)?.gaugeColor(scheme) ?? Color.primary }
+  private var alertInk: Color {
+    scheme == .dark ? Color(red: 1, green: 0.52, blue: 0.5) : Color(red: 0.7, green: 0.05, blue: 0.08)
+  }
   private var fraction: Double? {
     guard let reading else { return nil }
     return model.style.remaining ? 100 - reading.percent : reading.percent
@@ -689,22 +754,22 @@ private struct GaugeButton: View {
 
   private var gauge: some View {
     ZStack {
-      Circle().stroke(reading == nil ? Color.secondary.opacity(0.6) : ink.opacity(0.20),
+      Circle().stroke(reading == nil ? Color.primary.opacity(0.65) : ink.opacity(0.23),
                       style: StrokeStyle(lineWidth: 2, dash: reading == nil ? [2, 3] : []))
       if let fraction {
         Circle().trim(from: 0, to: fraction / 100)
-          .stroke(warning ? Color.red : ink, style: StrokeStyle(lineWidth: 2.6, lineCap: .round))
+          .stroke(warning ? alertInk : ink, style: StrokeStyle(lineWidth: 2.6, lineCap: .round))
           .rotationEffect(.degrees(-90))
       }
       Image(systemName: source.symbol)
         .font(.system(size: 11, weight: .semibold))
-        .foregroundStyle(reading == nil ? Color.secondary : ink)
+        .foregroundStyle(ink)
     }
     .frame(width: 24, height: 24)
     .overlay(alignment: .topTrailing) {
       if warning {
         Image(systemName: "exclamationmark.circle.fill")
-          .symbolRenderingMode(.palette).foregroundStyle(Color.white, Color.red)
+          .symbolRenderingMode(.palette).foregroundStyle(scheme == .dark ? Color.black : Color.white, alertInk)
           .font(.system(size: 12)).offset(x: 4, y: -3)
       }
     }
@@ -714,6 +779,7 @@ private struct GaugeButton: View {
     let mode = model.style.mode
     let value = fraction.map(quotaValue)
     let details = model.details(source)
+    let window = model.limit(for: source).abbreviation
     return Button {
       if !preview { QuotaDashboard.showSource(source) }
     } label: {
@@ -721,16 +787,21 @@ private struct GaugeButton: View {
         gauge
         if mode != .icons {
           VStack(alignment: .leading, spacing: 1) {
-            if mode == .expanded { Text(source.title).font(.system(size: 10, weight: .semibold)) }
+            if mode == .expanded {
+              Text(source.title + " · " + window).font(.system(size: 11, weight: .semibold))
+            } else if model.sharedPillLimit == nil {
+              Text(window).font(.system(size: 10, weight: .semibold))
+            }
             if let value {
-              Text(value).font(.system(size: 12, weight: .bold)).monospacedDigit()
-                .foregroundStyle(warning ? Color.red : Color.primary)
+              Text(value).font(.system(size: 13, weight: .bold)).monospacedDigit()
             } else {
-              Text(mode == .compact && model.disconnected.contains(source) ? "Off" : model.unavailable(source)).font(.system(size: mode == .expanded ? 11 : 10, weight: .medium))
-                .foregroundStyle(.secondary)
+              let status = model.unavailable(source)
+              let compact = model.disconnected.contains(source) ? "Off" : model.failed.contains(source) ? "Failed" : status
+              Text(mode == .compact ? compact : status)
+                .font(.system(size: mode == .expanded ? 12 : 11, weight: .medium))
             }
             if mode == .expanded, let reading {
-              Text(reading.countdown(model.now)).font(.system(size: 10)).foregroundStyle(.secondary)
+              Text(reading.countdown(model.now)).font(.system(size: 11, weight: .medium)).monospacedDigit()
             }
           }.frame(maxWidth: .infinity, alignment: .leading).lineLimit(1).minimumScaleFactor(0.75)
         }
@@ -741,7 +812,8 @@ private struct GaugeButton: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .accessibilityLabel(details)
+    .accessibilityLabel(source.caption)
+    .accessibilityValue(model.pillSummary(source))
     .accessibilityHint("Open this provider in AI usage")
     .help(details)
     .onHover { hover = $0 }
@@ -752,16 +824,19 @@ private struct QuotaPill: View {
   @ObservedObject var model: QuotaModel
   var preview = false
   @Environment(\.accessibilityReduceTransparency) private var opaque
+  @Environment(\.colorSchemeContrast) private var contrast
 
   var body: some View {
     let size = model.style.size
     return HStack(spacing: 4) {
-      Image(systemName: "circle.grid.2x2.fill").foregroundStyle(.secondary)
+      Image(systemName: "circle.grid.2x2.fill").accessibilityLabel("Move floating pill")
         .frame(width: 14, height: 28).overlay(QuotaHandle()).help("Drag to move")
       VStack(spacing: 0) {
-        Text(model.settings.limit.abbreviation).bold()
-        Text(model.style.remaining ? "left" : "used").foregroundStyle(.secondary)
-      }.font(.system(size: 9)).frame(width: 24)
+        Text(model.sharedPillLimit?.abbreviation ?? "%").bold()
+          .help("Hover over a provider to see its limit and reset.")
+        Text(model.style.remaining ? "left" : "used")
+      }.font(.system(size: 10, weight: .medium)).frame(width: 26)
+        .accessibilityHidden(true)
       ForEach(model.style.order) { source in
         GaugeButton(model: model, source: source, preview: preview)
       }
@@ -771,13 +846,13 @@ private struct QuotaPill: View {
       Button {
         model.change { $0.pill = false }
         QuotaDashboard.syncPill()
-      } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary).frame(width: 16, height: 28) }
+      } label: { Image(systemName: "xmark.circle.fill").frame(width: 16, height: 28) }
         .accessibilityLabel("Hide floating pill").help("Hide floating pill")
     }
     .font(.system(size: 12, weight: .medium)).buttonStyle(.plain)
     .frame(width: size.width, height: size.height)
     .background {
-      if opaque {
+      if opaque || contrast == .increased {
         Capsule().fill(Color(nsColor: .windowBackgroundColor))
       } else {
         Capsule().fill(.thickMaterial).opacity(Double(model.style.opacity) / 100)
@@ -798,7 +873,7 @@ private struct PillOptions: View {
 
   private func selection(_ source: QuotaSource) -> some View {
     let index = style.order.firstIndex(of: source)
-    return HStack(spacing: 12) {
+    return HStack(spacing: 6) {
       Toggle(isOn: Binding(get: { index != nil }, set: { enabled in
         model.configure { design in
           if enabled { design.order.append(source) }
@@ -806,12 +881,21 @@ private struct PillOptions: View {
         }
       })) {
         Label {
-          Text(source.caption)
+          Text(source.title)
         } icon: {
           Image(systemName: source.symbol).foregroundStyle(style.ink(source).color)
         }
       }.disabled(index != nil && style.order.count == 1)
+        .help(source.caption).accessibilityLabel(source.caption)
       Spacer()
+      Picker("Limit", selection: Binding(get: { style.windows[source.rawValue] }, set: { limit in
+        model.configure { $0.windows[source.rawValue] = limit }
+      })) {
+        Text("Default").tag(nil as Limit?)
+        ForEach(model.choices(for: source), id: \.self) { limit in
+          Text(limit.title).tag(Optional(limit))
+        }
+      }.labelsHidden().frame(width: 98).accessibilityLabel(source.caption + " limit")
       Picker("Color", selection: Binding(get: { style.ink(source) }, set: { ink in
         model.configure { $0.colors[source.rawValue] = ink }
       })) {
@@ -858,18 +942,23 @@ private struct PillOptions: View {
           Text("Left").tag(true)
         }.pickerStyle(.segmented).frame(maxWidth: 210)
         Spacer()
-        Picker("Limit", selection: Binding(get: { model.settings.limit }, set: { next in
+        Picker("Default limit", selection: Binding(get: { model.settings.limit }, set: { next in
           model.change { $0.limit = next }
         })) {
           ForEach(model.limits, id: \.self) { limit in Text(limit.title).tag(limit) }
-        }.frame(width: 158)
+        }.frame(width: 200)
       }
       Divider()
-      Text("Providers in display order").font(.headline)
+      HStack {
+        Text("Providers in display order").font(.headline)
+        Spacer()
+        Button("Use default for all") { model.configure { $0.windows.removeAll() } }
+          .disabled(style.windows.isEmpty)
+      }
       ForEach(style.order + QuotaSource.allCases.filter { !style.order.contains($0) }) { source in
         selection(source)
       }
-      Text("Choosing a provider only changes the pill. Set up readings in Connections or Background collection.")
+      Text("Checkboxes control pill visibility. Limit choices apply to the pill and AI usage. Duet reports weekly only. Set up readings in Connections or Background collection.")
         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       Divider()
       Picker("Appearance", selection: binding(\.theme)) {
@@ -922,7 +1011,8 @@ enum QuotaDashboard {
     // In that case refresh now instead of leaving a stale gauge until the next poll.
     let readings = model.current.values.flatMap { $0 }
     if readings.contains(where: { $0.current(model.now) != $0.current(now) }) { model.advanceClock() }
-    let deadlines = readings.map { $0.expires }
+    // After a reading goes stale, its label must still change at reset.
+    let deadlines = readings.map { $0.expires } + readings.compactMap { $0.reset }
     guard let next = deadlines.filter({ $0 > now }).min() else { return }
     let wake = Timer(fire: next, interval: 0, repeats: false) { _ in
       Task { @MainActor in
@@ -1190,7 +1280,13 @@ enum QuotaDashboard {
     let config = folder.appendingPathComponent("quota-display.json")
     try fs.removeItem(at: config)
     try fs.createDirectory(at: config, withIntermediateDirectories: false)
+    let cleared = DispatchSemaphore(value: 0)
+    let observer = NotificationCenter.default.addObserver(
+      forName: Notification.Name("opsLocalQuotaHistoryCleared"), object: nil, queue: nil
+    ) { _ in cleared.signal() }
+    defer { NotificationCenter.default.removeObserver(observer) }
     stopped.change { $0.history = false }
+    precondition(cleared.wait(timeout: .now()) == .success)
     precondition(stopped.needsClear && !stopped.settings.history && stopped.history.rows.isEmpty)
     stopped.record(.codex, usage(92), at: date)
     stopped.change { $0.history = true }
@@ -1207,6 +1303,7 @@ enum QuotaDashboard {
     let partial = #"{"history":false,"pill":true,"limit":10080,"design":{"mode":"Icons","order":["duet"]}}"#
     try Data(partial.utf8).write(to: pref)
     let migrated = QuotaModel(trial)
+    precondition(migrated.style.windows.isEmpty && migrated.limit(for: .duet) == .week)
     precondition(migrated.style.order == [.duet] && migrated.style.mode == .icons)
     precondition(!migrated.settings.history && migrated.style.warning == 80)
     let broken = Data(partial.replacingOccurrences(of: "Icons", with: "unsupported").utf8)
@@ -1222,6 +1319,8 @@ enum QuotaDashboard {
     demo.configure { $0.order = [] }
     demo.configure { $0.order = [.codex, .codex] }
     demo.configure { $0.warning = 110 }
+    demo.configure { $0.windows["unknown"] = .week }
+    demo.configure { $0.windows["duet"] = .short }
     precondition(demo.style == PillDesign())
     demo.configure { style in
       style.order = [.claude, .codex, .gemini, .duet]
@@ -1283,6 +1382,35 @@ enum QuotaDashboard {
       demo.record(source, CodexUsage(windows: [CodexWindow(label: label, usedPercent: amount,
         resetsAt: now.addingTimeInterval(3.5 * 86400), windowMinutes: 10080)], observedAt: now, resetCredits: nil), at: now)
     }
+    demo.configure { $0.windows = ["codex": .day, "duet": .week] }
+    precondition(demo.sharedPillLimit == nil && demo.latest(.codex) == nil)
+    precondition(demo.unavailable(.codex) == "Unavailable" && !demo.details(.codex).contains("%"))
+    let mixed = QuotaModel(trial)
+    precondition(mixed.style == demo.style && mixed.choices(for: .codex).contains(.day))
+    precondition(mixed.choices(for: .duet) == [.week] && !mixed.choices(for: .claude).contains(.day))
+    mixed.change { $0.limit = .short }
+    precondition(mixed.limit(for: .codex) == .day && mixed.limit(for: .duet) == .week)
+    precondition(mixed.limit(for: .claude) == .short)
+    mixed.record(.codex, extra, at: now)
+    precondition(mixed.latest(.codex)?.percent == 5 && mixed.details(.codex).contains("Daily"))
+    mixed.record(.codex, extra, at: now.addingTimeInterval(900))
+    precondition(mixed.pillSummary(.codex) == "Daily, Stale")
+    precondition(mixed.unavailable(.codex) == "Stale" && !mixed.details(.codex).contains("%"))
+    mixed.record(.codex, extra, at: now.addingTimeInterval(-1))
+    precondition(mixed.latest(.codex) == nil && mixed.unavailable(.codex) == "Check clock")
+    mixed.record(.codex, extra, at: now)
+    precondition(mixed.latest(.codex)?.percent == 5 && mixed.clockError.isEmpty)
+    mixed.configure { $0.order = [.codex] }
+    precondition(mixed.sharedPillLimit == .day)
+    mixed.configure { $0.windows.removeAll() }
+    precondition(QuotaModel(trial).sharedPillLimit == .short && mixed.latest(.codex) == nil)
+    demo.record(.codex, extra, at: now)
+    precondition(demo.pillSummary(.claude).contains("92% used, usage warning"))
+    precondition(demo.pillSummary(.duet).contains("0% used"))
+    demo.configure { $0.remaining = true }
+    precondition(demo.pillSummary(.claude).contains("8% left, usage warning"))
+    precondition(demo.pillSummary(.codex).hasPrefix("Daily, 95% left, Reset unknown"))
+    demo.configure { $0.remaining = false }
     for mode in PillMode.allCases {
       demo.configure { $0.mode = mode }
       let expected = demo.style.size
@@ -1298,7 +1426,14 @@ enum QuotaDashboard {
         precondition(pixels.pixelsWide >= Int(expected.width))
       }
     }
-    print("Pill migration, placement, state labels, weekly pace, selection, order, colors and 3 modes in both appearances passed.")
+    demo.invalidate(.claude)
+    demo.invalidate(.duet, disconnected: true)
+    demo.record(.codex, extra, at: now.addingTimeInterval(900))
+    precondition(demo.pillSummary(.claude) == "Weekly, Check failed")
+    precondition(demo.pillSummary(.duet) == "Weekly, Disconnected")
+    precondition(demo.pillSummary(.codex) == "Daily, Stale")
+    precondition(demo.pillSummary(.gemini) == "Weekly, Stale")
+    print("Pill accessibility summaries, migration, per-provider windows, clock skew, placement, state labels, weekly pace, selection, order, colors and 3 modes in both appearances passed.")
 
     print("AI usage passed opt-in, numeric-only storage, primary limits, peaks, expiry, failure, gaps, clearing and 30-day retention checks.")
   }

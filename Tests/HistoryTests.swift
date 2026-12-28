@@ -39,9 +39,17 @@ enum HistoryTests {
     precondition(startup[0]["ram"] as? Double == 21)
     let exact = try history.rows(from: first, through: first, keys: ["cpu","unknown","top_ram"])
     precondition(exact.count == 1 && exact[0].count == 2 && exact[0]["cpu"] as? Double == 0)
+    let zero = try history.cpuSummary(from: first, through: first)
+    precondition(zero.mean == 0 && zero.measured == 1 && zero.samples == 1)
+    let before = try history.cpuSummary(from: first - 2, through: first - 1)
+    let after = try history.cpuSummary(from: first + 1, through: now)
+    for gap in [before, after] {
+      precondition(gap.mean == nil && gap.measured == 0 && gap.samples == 0)
+    }
     let later = try history.rows(from: first + 1, through: now, keys: ["cpu"])
     precondition(later.isEmpty)
     for (start, end) in [(first + 1, first), (-1, first), (first, now + 1), (now - 31*86400, now)] {
+      precondition((try? history.cpuSummary(from: start, through: end)) == nil)
       precondition((try? history.rows(from: start, through: end, keys: ["cpu"])) == nil)
     }
     let dst = try history.rows(from: now - 25 * 3600, through: now, keys: ["ram"])
@@ -158,6 +166,12 @@ enum HistoryTests {
     precondition(cpu.points[1].count == 3 && cpu.points[1].bucket - cpu.points[0].bucket == 2)
     precondition(chart.latest?["cpu"] as? Double == 80 && chart.latest?["ram"] == nil)
     precondition(chart.series["ram"]?.count == 1 && chart.series["unknown"] == nil)
+    precondition(month.record(["at": 1_800_003_780, "cpu": -1]))
+    precondition(month.record(["at": 1_800_003_840, "cpu": 101]))
+    let invalidOnly = try month.cpuSummary(from: 1_800_003_780, through: 1_800_003_840)
+    precondition(invalidOnly.mean == nil && invalidOnly.measured == 0 && invalidOnly.samples == 2)
+    let mixed = try month.cpuSummary(from: 1_800_000_000, through: 1_800_003_840)
+    precondition(mixed.mean == 60 && mixed.measured == 5 && mixed.samples == 8)
     // Seed a full month directly. Measure a real chart read, excluding fixture setup.
     let dbPath = folder.appendingPathComponent("history.sqlite3")
     var seed: OpaquePointer?
@@ -182,12 +196,24 @@ enum HistoryTests {
     let week = try month.chart(hours: 168, keys: ["cpu"])
     precondition(week.minutes == 10 && week.sampleCount == 10_081 && week.series["cpu"]?.points.count == 1_009)
     print("Synthetic 30-day SQLite read and aggregation for 43,201 samples × 8 metrics: \(elapsed)")
+    let summary = try month.cpuSummary(from: 1_800_005_400 - 720 * 3600, through: 1_800_005_400)
+    precondition(summary.samples == 43_201 && summary.measured == 43_201)
+    precondition(abs(summary.mean! - full.series["cpu"]!.mean) < 1e-9)
+    if CommandLine.arguments.contains("--benchmark") { try benchmarkCPU(month) }
     try month.wipe()
     precondition(month.preferredHours() == 720)
     let preferences = folder.appendingPathComponent("history-range.json")
     try Data("888".utf8).write(to: preferences)
     precondition(month.preferredHours() == 1)
     print("Verified isolated 30-day range, gaps, weighted summaries and bounded chart points.")
+    try checkRetention()
+    var info = stat()
+    precondition(stat(folder.path, &info) == 0)
+    let pinned = URL(fileURLWithPath: "/.vol/\(info.st_dev)/\(info.st_ino)", isDirectory: true)
+    let pinnedHistory = History(directory: pinned, clock: { now })
+    precondition(pinnedHistory.record(["at": now, "cpu": 35]))
+    let pinnedRead = try History(directory: folder, clock: { now }).rows(hours: 1)
+    precondition(pinnedRead.count == 1)
     let bad = History(directory: settings, clock: { now })
     precondition(!bad.record(["at": now, "ram": 1]))
     let symlinkFolder = liveState.appendingPathComponent("symlink")
@@ -204,5 +230,124 @@ enum HistoryTests {
     print(
       "History checks passed: minute cadence, warmup, privacy, restart, bounded queries, retention, wipe and failures."
     )
+  }
+
+  // Optional release-build benchmark. Alternate order to reduce warm-cache bias.
+  private static func benchmarkCPU(_ history: History) throws {
+    let end = 1_800_005_400
+    for hours in [24, 168, 720] {
+      let start = end - hours * 3600
+      var rowsTime = [Duration](), summaryTime = [Duration]()
+      for iteration in 0..<12 {
+        for baseline in [iteration.isMultiple(of: 2), !iteration.isMultiple(of: 2)] {
+          let began = ContinuousClock.now
+          if baseline {
+            let rows = try history.rows(from: start, through: end, keys: ["cpu"])
+            let values = rows.compactMap { ($0["cpu"] as? NSNumber)?.doubleValue }
+              .filter { $0.isFinite && $0 >= 0 && $0 <= 100 }
+            let average = values.reduce(0, +) / Double(values.count)
+            precondition(values.count == hours * 60 + 1 && average.isFinite)
+            if iteration > 0 { rowsTime.append(began.duration(to: .now)) }
+          } else {
+            let result = try history.cpuSummary(from: start, through: end)
+            precondition(result.measured == hours * 60 + 1 && result.mean != nil)
+            if iteration > 0 { summaryTime.append(began.duration(to: .now)) }
+          }
+        }
+      }
+      print("CPU \(hours)h median of 11, rows \(rowsTime.sorted()[5]), SQL \(summaryTime.sorted()[5])")
+    }
+  }
+
+  private static func checkRetention() throws {
+    let folder = liveState.appendingPathComponent("retention")
+    let base = 1_800_000_030, day = 86_400
+    var now = base, ticks = 543_210
+    func openHistory() -> History {
+      History(directory: folder, monotonic: { ticks }, clock: { now })
+    }
+    let h = openHistory()
+    let defaults = try h.retentionDays()
+    precondition(defaults == 0)
+    var db: OpaquePointer?
+    precondition(sqlite3_open(folder.appendingPathComponent("history.sqlite3").path, &db) == SQLITE_OK)
+    defer { sqlite3_close(db) }
+    func run(_ sql: String) {
+      precondition(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+    }
+    func count(before end: Int) -> Int {
+      var stmt: OpaquePointer?
+      precondition(sqlite3_prepare_v2(db, "SELECT count(*) FROM samples WHERE at < \(end)", -1, &stmt, nil) == SQLITE_OK)
+      defer { sqlite3_finalize(stmt) }
+      precondition(sqlite3_step(stmt) == SQLITE_ROW)
+      return Int(sqlite3_column_int64(stmt, 0))
+    }
+    let boundary = base - 30 * day
+    run("""
+      DROP TABLE hardware_retention;
+      WITH RECURSIVE seq(n) AS (VALUES (0) UNION ALL SELECT n+1 FROM seq WHERE n < 1441)
+      INSERT INTO samples(minute, at, cpu)
+      SELECT \(boundary / 60)-n, \(boundary)-60*n, 42 FROM seq
+      """)
+    precondition(h.record(["at": base-60, "cpu": 10]))
+    precondition(count(before: boundary) == 1441)
+    for days in [365, 90, 30] {
+      try h.setRetention(days: days)
+      let persisted = try openHistory().retentionDays()
+      precondition(persisted == days)
+    }
+    for days in [-1, 1, 31, Int.max] {
+      do { try h.setRetention(days: days); preconditionFailure("Bad retention") }
+      catch History.Failure.invalidRetention {}
+    }
+    let other = try History(directory: liveState).retentionDays()
+    precondition(other == 0)
+    precondition(h.record(["at": base-120, "cpu": 5]))
+    precondition(count(before: boundary) == 1441)
+    // Force failure after expiry has run. Both insertion and deletion must roll back.
+    run("CREATE TRIGGER reject BEFORE INSERT ON hardware_retention BEGIN SELECT RAISE(ABORT,'fixture'); END")
+    precondition(!h.record(["at": now, "cpu": 50]))
+    precondition(count(before: boundary) == 1441 && count(before: base+1) == 1444)
+    run("DROP TRIGGER reject")
+    precondition(h.record(["at": now, "cpu": 50]))
+    precondition(count(before: boundary) == 1 && count(before: boundary+1) == 2)
+    precondition(openHistory().record(["at": now, "cpu": 70]))
+    precondition(count(before: boundary) == 1) // no-op upsert
+    // A forward jump could exceed uptime on a recently booted machine.
+    // It must not be mistaken for a reboot even after five stable minutes.
+    now = base + 7 * day - 600
+    ticks += 60
+    precondition(h.record(["at": now, "cpu": 1]))
+    now += 300
+    ticks += 300
+    precondition(h.record(["at": now, "cpu": 1]))
+    precondition(count(before: boundary) == 1)
+    now += 365 * day
+    ticks += 60
+    precondition(h.record(["at": now, "cpu": 1]))
+    let jumped = try openHistory().retentionPaused()
+    precondition(jumped && count(before: boundary) == 1)
+    now = base - 180
+    precondition(h.record(["at": now, "cpu": 1]))
+    let rolledBack = try h.retentionPaused()
+    precondition(rolledBack && count(before: boundary) == 1)
+    now = base + 3600
+    ticks = 10
+    let reboot = openHistory()
+    precondition(reboot.record(["at": now, "cpu": 1]))
+    precondition(count(before: boundary) == 1)
+    now += 300
+    ticks += 300
+    precondition(reboot.record(["at": now, "cpu": 1]))
+    let paused = try reboot.retentionPaused()
+    precondition(!paused && count(before: boundary+1) == 0)
+    try reboot.setRetention(days: 0)
+    now += 400 * day
+    ticks += 400 * day
+    precondition(reboot.record(["at": now, "cpu": 1]))
+    precondition(count(before: base+1) > 0)
+    let disabled = try openHistory().retentionDays()
+    precondition(disabled == 0)
+    print("Verified opt-in expiry, upgrade, isolation, bounded atomic cleanup, clock jumps and reboot recovery.")
   }
 }

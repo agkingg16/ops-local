@@ -138,21 +138,29 @@ private struct WorkflowFolder: Codable, Sendable {
 }
 
 
-@MainActor final class WorkflowResults: ObservableObject {
+@MainActor final class WorkflowResults: NSObject, ObservableObject {
+  private static var started = false
   private static let shared = WorkflowResults(profile: liveState)
+  private var unreadable = false
   private let config: URL
   private var panel: NSWindow?
   private var timer: Timer?
+  private var expiry: Timer?
   private var worker: Task<WorkflowScan, Error>?
   private var revision = 0
   @Published fileprivate private(set) var folder: WorkflowFolder?
   @Published fileprivate private(set) var scan: WorkflowScan?
+  @Published fileprivate private(set) var expired = false
   @Published fileprivate private(set) var busy = false
   @Published fileprivate private(set) var warning = ""
+  @Published fileprivate private(set) var needsRetry = false
   @Published fileprivate private(set) var saveError = ""
 
   private init(profile: URL) {
     config = profile.appendingPathComponent("workflow-results.json")
+    super.init()
+    NotificationCenter.default.addObserver(self, selector: #selector(terminating(_:)),
+      name: NSApplication.willTerminateNotification, object: nil)
     let fd = open(config.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
     if fd < 0 && errno == ENOENT { return }
     do {
@@ -161,11 +169,36 @@ private struct WorkflowFolder: Codable, Sendable {
       guard WorkflowFolder.intervals.contains(value.minutes) else { throw WorkflowError.invalid }
       folder = value
     } catch {
+      unreadable = true
       saveError = "Couldn’t read workflow settings. Checks are off. Clear the settings or choose a folder again."
     }
   }
 
-  static func start() { shared.schedule() }
+  static func start() {
+    started = true
+    shared.schedule()
+  }
+
+  static func healthSummary() -> String {
+    started ? shared.health(at: Date()) : "Not started"
+  }
+
+  private func health(at now: Date) -> String {
+    if needsRetry { return "Stopped · retry saving settings" }
+    if unreadable { return "Settings unreadable · off" }
+    guard let folder else { return "Off" }
+    guard folder.active else { return "Paused" }
+    if busy { return "Checking…" }
+    if !warning.isEmpty { return "Check failed" }
+    if expired { return "Stale · check delayed" }
+    guard scan != nil else { return "Waiting for first check" }
+    guard let current = current(at: now) else { return "Stale · check delayed" }
+    if current.rejected > 0 || current.runs.contains(where: { $0.outcome == .partial || $0.outcome == .unknown }) {
+      return "Partial · unresolved results"
+    }
+    if current.runs.count == 1 { return "Checked · 1 result" }
+    return current.runs.isEmpty ? "Checked · no results" : "Checked · \(current.runs.count) results"
+  }
 
   static func summary(from: Date, to: Date) -> (passed: Int, failed: Int, unknown: Int)? {
     shared.current(at: Date())?.summary(from: from, to: to)
@@ -178,14 +211,50 @@ private struct WorkflowFolder: Codable, Sendable {
     return scan
   }
 
+  // Derived views cache aggregates. Withdraw the scan at its own deadline
+  // even if the next check is delayed, in progress, or interrupted by sleep.
+  private func expireIfNeeded(at now: Date) {
+    guard scan != nil, current(at: now) == nil else { return }
+    expiry?.invalidate()
+    expiry = nil
+    expired = true
+    scan = nil
+    NotificationCenter.default.post(name: Notification.Name("opsLocalActivityChanged"), object: nil)
+  }
+
+  @objc private func timeChanged(_ note: Notification) {
+    expireIfNeeded(at: Date())
+    if scan != nil { scheduleExpiry() }
+  }
+
+  private func scheduleExpiry() {
+    expiry?.invalidate()
+    expiry = nil
+    guard let folder, folder.active, let scan else { return }
+    let deadline = scan.checked.addingTimeInterval(Double(folder.minutes * 60))
+    let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
+      Task { @MainActor in self?.expireIfNeeded(at: Date()) }
+    }
+    expiry = timer
+    RunLoop.main.add(timer, forMode: .common)
+  }
+
   private func stop() {
     revision += 1
     timer?.invalidate()
     timer = nil
+    expiry?.invalidate()
+    expiry = nil
+    expired = false
+    #if !OPS_TEST
+    NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.didWakeNotification, object: nil)
+    NotificationCenter.default.removeObserver(self, name: .NSSystemClockDidChange, object: nil)
+    #endif
     worker?.cancel()
     worker = nil
     busy = false
     scan = nil
+    NotificationCenter.default.post(name: Notification.Name("opsLocalActivityChanged"), object: nil)
     warning = ""
   }
 
@@ -193,6 +262,10 @@ private struct WorkflowFolder: Codable, Sendable {
     stop()
     #if !OPS_TEST
       guard let folder, folder.active else { return }
+      NotificationCenter.default.addObserver(self, selector: #selector(timeChanged(_:)),
+        name: .NSSystemClockDidChange, object: nil)
+      NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(timeChanged(_:)),
+        name: NSWorkspace.didWakeNotification, object: nil)
       check()
       let wake = Timer(timeInterval: Double(folder.minutes * 60), repeats: true) { [weak self] _ in
         Task { @MainActor in self?.check() }
@@ -212,9 +285,12 @@ private struct WorkflowFolder: Codable, Sendable {
     Task { [weak self] in
       let result = await task.result
       guard let self, self.revision == ticket else { return }
+      defer { NotificationCenter.default.post(name: Notification.Name("opsLocalActivityChanged"), object: nil) }
       self.busy = false
       self.worker = nil
       self.scan = nil
+      self.expired = false
+      defer { self.scheduleExpiry() }
       switch result {
       case .success(let value):
         self.scan = value
@@ -227,6 +303,10 @@ private struct WorkflowFolder: Codable, Sendable {
     }
   }
 
+  @objc private func terminating(_ notification: Notification) {
+    if needsRetry, folder?.active != true { save(folder) }
+  }
+
   fileprivate func save(_ next: WorkflowFolder?) {
     do {
       if let next {
@@ -234,11 +314,14 @@ private struct WorkflowFolder: Codable, Sendable {
         try JSONEncoder().encode(next).write(to: config, options: .atomic)
       } else if unlink(config.path) != 0 && errno != ENOENT { throw WorkflowError.invalid }
       saveError = ""
+      unreadable = false
+      needsRetry = false
     } catch {
       if next?.active == true {
         saveError = "Couldn’t save the folder or schedule. Previous settings still apply."
         return
       }
+      needsRetry = true
       saveError = "Stopped for this session. Couldn’t update saved settings. Retry before quitting."
     }
     folder = next
@@ -354,6 +437,9 @@ private struct WorkflowView: View {
               .disabled(model.busy || !folder.active)
           }
         }
+        if model.needsRetry && model.folder?.active != true {
+          Button("Retry saving paused settings") { model.save(model.folder) }
+        }
         if !model.saveError.isEmpty { Text(model.saveError).foregroundStyle(.orange) }
         if !model.warning.isEmpty { Text(model.warning).foregroundStyle(.orange) }
         Divider()
@@ -369,16 +455,14 @@ private struct WorkflowView: View {
         Divider()
         if let folder = model.folder, model.warning.isEmpty {
           if !folder.active { Text("Checks paused. Resume to reload results.") }
-          else if let snapshot = model.scan {
-            TimelineView(.periodic(from: .now, by: 15)) { context in
-              if model.current(at: max(context.date, Date())) != nil {
-                VStack(alignment: .leading, spacing: 12) {
-                  Text("Checked \(snapshot.checked.formatted(date: .abbreviated, time: .shortened)) · Results (\(snapshot.runs.count))")
-                    .foregroundStyle(.secondary)
-                  report(snapshot)
-                }.frame(maxWidth: .infinity, alignment: .leading)
-              } else { Text("Results are out of date. Check again.").foregroundStyle(.orange) }
-            }
+          else if let snapshot = model.current(at: Date()) {
+            VStack(alignment: .leading, spacing: 12) {
+              Text("Checked \(snapshot.checked.formatted(date: .abbreviated, time: .shortened)) · Results (\(snapshot.runs.count))")
+                .foregroundStyle(.secondary)
+              report(snapshot)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+          } else if model.expired || model.scan != nil {
+            Text("Results are out of date. Check again.").foregroundStyle(.orange)
           }
         }
       }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
@@ -401,6 +485,9 @@ extension WorkflowResults {
       defer { try? fs.removeItem(at: profile) }
       let model = WorkflowResults(profile: profile)
       precondition(model.folder == nil && model.current(at: now) == nil)
+      precondition(model.health(at: now) == "Off")
+      try Data("invalid".utf8).write(to: model.config)
+      precondition(WorkflowResults(profile: profile).health(at: now).contains("unreadable"))
       var selection = try WorkflowFolder(root)
       model.save(selection)
       precondition(WorkflowResults(profile: profile).folder?.active == true)
@@ -411,14 +498,23 @@ extension WorkflowResults {
         try Data(content.utf8).write(to: root.appendingPathComponent(name + ".ops-result.json"))
       }
       let empty = try selection.scan(now: now)
+      model.scan = empty
+      precondition(model.health(at: now) == "Checked · no results")
+      model.warning = "fixture error"
+      precondition(model.health(at: now) == "Check failed")
+      model.warning = ""
       precondition(empty.summary(from: .distantPast, to: now) == nil)
       try write("one", sample)
       try write("two", pass)
+      model.scan = try selection.scan(now: now)
+      precondition(model.health(at: now) == "Checked · 2 results")
       try write("three", partial)
       try write(".hidden", sample)
       try fs.createSymbolicLink(at: root.appendingPathComponent("link.ops-result.json"),
           withDestinationURL: root.appendingPathComponent("one.ops-result.json"))
       let valid = try selection.scan(now: now)
+      model.scan = valid
+      precondition(model.health(at: now).hasPrefix("Partial"))
       let counts = valid.summary(from: .distantPast, to: now)!
       precondition(valid.runs.count == 3 && counts.passed == 1 && counts.failed == 1 && counts.unknown == 1)
       precondition(valid.summary(from: now, to: .distantFuture) == nil)
@@ -437,11 +533,55 @@ extension WorkflowResults {
       let incomplete = damaged.summary(from: .distantPast, to: now)!
       precondition(incomplete.passed == 0 && incomplete.failed == 1 && incomplete.unknown == 3)
       model.scan = damaged
+      precondition(model.health(at: now).hasPrefix("Partial"))
+      precondition(model.health(at: now.addingTimeInterval(300)).hasPrefix("Stale"))
       precondition(model.current(at: now.addingTimeInterval(300)) == nil)
+      model.scheduleExpiry()
+      precondition(model.expiry?.fireDate == now.addingTimeInterval(300))
+      model.expireIfNeeded(at: now.addingTimeInterval(299))
+      precondition(model.scan != nil && !model.expired)
+      let invalidated = DispatchSemaphore(value: 0)
+      let observer = NotificationCenter.default.addObserver(forName: Notification.Name("opsLocalActivityChanged"),
+        object: nil, queue: nil) { _ in invalidated.signal() }
+      model.expireIfNeeded(at: now.addingTimeInterval(300))
+      precondition(model.scan == nil && model.expired && model.expiry == nil)
+      NotificationCenter.default.removeObserver(observer)
+      precondition(invalidated.wait(timeout: .now()) == .success)
+      model.scan = WorkflowScan(runs: valid.runs, rejected: 0, checked: Date().addingTimeInterval(-301))
+      model.expired = false
+      model.timeChanged(Notification(name: NSWorkspace.didWakeNotification))
+      precondition(model.expired && model.scan == nil)
+      model.scan = valid
+      model.expired = false
+      model.scheduleExpiry()
+      let pending = model.expiry
       selection.active = false
       model.save(selection)
       precondition(model.scan == nil && WorkflowResults(profile: profile).folder?.active == false)
-      model.save(nil)
+      precondition(model.health(at: now) == "Paused")
+      precondition(pending?.isValid == false && model.expiry == nil && !model.expired)
+      // A directory at the settings path forces both write and unlink to
+      // fail even in elevated test environments. Restore the old active
+      // file before termination to simulate a transient storage failure.
+      selection.active = true
+      let backup = profile.appendingPathComponent("backup")
+      for clear in [false, true] {
+        model.save(selection)
+        model.scan = valid
+        try fs.moveItem(at: model.config, to: backup)
+        try fs.createDirectory(at: model.config, withIntermediateDirectories: false)
+        var paused = selection
+        paused.active = false
+        model.save(clear ? nil : paused)
+        precondition(model.health(at: now).contains("retry"))
+        precondition(model.needsRetry && model.scan == nil && model.folder?.active != true)
+        try fs.removeItem(at: model.config)
+        try fs.moveItem(at: backup, to: model.config)
+        model.terminating(Notification(name: NSApplication.willTerminateNotification))
+        let restored = WorkflowResults(profile: profile)
+        precondition(!model.needsRetry && restored.saveError.isEmpty)
+        precondition(clear ? restored.folder == nil : restored.folder?.active == false)
+      }
       precondition(WorkflowResults(profile: profile).folder == nil && fs.fileExists(atPath: root.path))
       for i in 0...256 { try write("excess-\(i)", sample) }
       do { _ = try selection.scan(now: now); preconditionFailure("Unbounded scan") }
@@ -452,7 +592,7 @@ extension WorkflowResults {
       let link = profile.appendingPathComponent("link")
       try fs.createSymbolicLink(at: link, withDestinationURL: root)
       precondition((try? WorkflowFolder(link)) == nil)
-      print("Workflow results passed opt-in, schema, incomplete outcomes, limits, pause, clear and folder identity checks.")
+      print("Workflow results passed opt-in, schema, incomplete outcomes, limits, expiry, wake, pause, clear and folder identity checks.")
     } catch { preconditionFailure("Workflow fixture failed, \(error)") }
   }
 }

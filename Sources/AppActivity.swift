@@ -51,15 +51,20 @@ private struct ActivityHistory: Codable, Equatable {
     }.filter { $0.value > 0 }
   }
 
-  mutating func record(app: String, start: Date, seconds duration: Int) {
+  mutating func record(app: String, start: Date, seconds duration: Int) -> Bool {
     guard enabled, seconds[app] != nil, (1...45).contains(duration),
-          let hour = Calendar.current.dateInterval(of: .hour, for: start) else { return }
+          let hour = Calendar.current.dateInterval(of: .hour, for: start) else { return false }
+    var added = false
     let first = min(duration, max(0, Int(ceil(hour.end.timeIntervalSince(start)))))
     for (boundary, amount) in [(hour.start, first), (hour.end, duration - first)] where amount > 0 {
       let stamp = Int(boundary.timeIntervalSince1970)
       let available = 3600 - seconds.values.reduce(0) { $0 + ($1[stamp] ?? 0) }
-      if available > 0 { seconds[app]?[stamp, default: 0] += min(amount, available) }
+      if available > 0 {
+        seconds[app]?[stamp, default: 0] += min(amount, available)
+        added = true
+      }
     }
+    return added
   }
 
   static func load(_ file: URL) throws -> Self {
@@ -102,16 +107,22 @@ private struct ActivitySampler {
     // A user can return from idle between ticks. Never bridge a possible
     // idle gap, even when both endpoint samples are below the idle cutoff.
     guard prior.idle + elapsed < 60 else { return false }
-    history.record(app: app, start: prior.at, seconds: Int(elapsed.rounded()))
-    return true
+    // Round the endpoints once so timer jitter cannot accumulate a second
+    // per tick or cause a fractional sample to straddle the wrong bucket.
+    let start = prior.at.timeIntervalSince1970.rounded()
+    let end = now.timeIntervalSince1970.rounded()
+    guard end > start else { return false }
+    return history.record(app: app, start: Date(timeIntervalSince1970: start), seconds: Int(end - start))
   }
 }
 
 @MainActor private final class ActivityModel: NSObject, ObservableObject {
   @Published private(set) var history = ActivityHistory()
   @Published private(set) var warning = ""
+  @Published private(set) var needsRetry = false
   @Published private(set) var unreadable = false
   @Published private(set) var checked: Date?
+  private var counted = false
   private let file: URL
   private var sampler = ActivitySampler()
   private var timer: Timer?
@@ -123,6 +134,10 @@ private struct ActivitySampler {
   init(profile: URL) {
     file = profile.appendingPathComponent("app-activity.json")
     super.init()
+    // Pausing removes the sampling observers. Keep this one through logout
+    // so even a failed reset has a chance to persist before the next launch.
+    NotificationCenter.default.addObserver(self, selector: #selector(terminating(_:)),
+      name: NSApplication.willTerminateNotification, object: nil)
     do {
       history = try ActivityHistory.load(file)
       let original = history
@@ -135,9 +150,32 @@ private struct ActivitySampler {
     }
   }
 
+  func health(at now: Date) -> String {
+    if needsRetry { return "Paused · retry saving settings" }
+    if unreadable { return "Settings unreadable · off" }
+    guard history.enabled else { return history.seconds.isEmpty ? "Off" : "Paused" }
+    guard blocks.isEmpty else { return "Suspended" }
+    guard let checked else { return "Waiting for first check" }
+    guard (0...Double(history.interval) * 1.3).contains(now.timeIntervalSince(checked))
+      else { return "Stale · check delayed" }
+    return counted ? "Last check added time" : "Last check added no time"
+  }
+
+  fileprivate func markCheck(at now: Date, counted: Bool) {
+    self.counted = counted
+    checked = now
+  }
+
+  func retryPaused() {
+    guard needsRetry, !history.enabled else { return }
+    save(history)
+  }
+
   private func save(_ next: ActivityHistory) {
+    defer { NotificationCenter.default.post(name: Notification.Name("opsLocalActivityChanged"), object: nil) }
     do {
       try next.write(file)
+      needsRetry = false
       history = next
       dirty = false
       lastWrite = Date()
@@ -147,6 +185,7 @@ private struct ActivitySampler {
       // Forget in-memory rows immediately, even if disk persistence fails.
       history = next
       history.enabled = false
+      needsRetry = true
       dirty = false
       stop()
       warning = "Couldn’t save changes. Sampling stopped for this session. Previous settings may resume at launch."
@@ -190,7 +229,6 @@ private struct ActivitySampler {
     checked = nil
     #if !OPS_TEST
     NSWorkspace.shared.notificationCenter.removeObserver(self)
-    NotificationCenter.default.removeObserver(self)
     #endif
   }
 
@@ -213,8 +251,6 @@ private struct ActivitySampler {
       NSWorkspace.didActivateApplicationNotification, NSWorkspace.didDeactivateApplicationNotification] {
       center.addObserver(self, selector: #selector(transition(_:)), name: name, object: nil)
     }
-    NotificationCenter.default.addObserver(self, selector: #selector(flush),
-      name: NSApplication.willTerminateNotification, object: nil)
     let token = generation
     let timer = Timer(timeInterval: Double(history.interval), repeats: true) { [weak self] _ in
       Task { @MainActor in
@@ -228,8 +264,13 @@ private struct ActivitySampler {
     #endif
   }
 
+  @objc fileprivate func terminating(_ notification: Notification) {
+    if dirty { save(history) }
+    retryPaused()
+  }
+
   #if !OPS_TEST
-  @objc private func flush() { if dirty { save(history) } }
+  private func flush() { if dirty { save(history) } }
 
   @objc private func transition(_ notification: Notification) {
     sampler.reset()
@@ -248,7 +289,7 @@ private struct ActivitySampler {
   private func sample() {
     guard history.enabled, blocks.isEmpty else { sampler.reset(); return }
     let now = Date()
-    checked = now
+    var added = false
     if Self.active(CGSessionCopyCurrentDictionary() as? [String: Any]),
        let app = NSWorkspace.shared.frontmostApplication, app.activationPolicy == .regular,
        app.isActive, !app.isHidden, !app.isTerminated, let id = app.bundleIdentifier,
@@ -257,8 +298,10 @@ private struct ActivitySampler {
       let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)
       if sampler.sample(&history, app: id, idle: idle, now: now, uptime: ProcessInfo.processInfo.systemUptime) {
         dirty = true
+        added = true
       }
     } else { sampler.reset() }
+    markCheck(at: now, counted: added)
     if abs(now.timeIntervalSince(lastWrite)) >= 60 {
       let old = history
       history.prune(now: now)
@@ -313,6 +356,7 @@ private struct ActivityPanel: View {
         } else { Text("Sampling off") }
       }
       if !model.warning.isEmpty { Text(model.warning).foregroundStyle(.orange) }
+      if model.needsRetry { Button("Retry saving paused settings") { model.retryPaused() } }
       Divider()
       HStack {
         Text(duration(all)).font(.title.bold()).monospacedDigit()
@@ -379,6 +423,10 @@ private struct ActivityPanel: View {
     if model == nil { model = ActivityModel(profile: liveState) }
   }
 
+  static func healthSummary() -> String {
+    model?.health(at: Date()) ?? "Not started"
+  }
+
   // Hour buckets are assigned by their local start in the half-open range.
   static func summary(from: Date, to: Date) -> (seconds: Int, apps: Int)? {
     guard let model, model.history.enabled else { return nil }
@@ -441,7 +489,14 @@ private struct ActivityPanel: View {
     var invalidHour = history
     invalidHour.seconds[id] = [1: 10]
     precondition(!invalidHour.valid)
-    // Keep the original boundary totals for the persistence checks below.
+    sampler.reset()
+    history.seconds[id] = [:]
+    precondition(!check(-14.25) && check(0.4) && check(15.05))
+    precondition(history.totals(from: .distantPast, to: boundary)[id] == 14)
+    precondition(history.totals(from: boundary, to: .distantFuture)[id] == 15)
+    precondition(check(30, idle: 45) && !check(45, idle: 0))
+    history.seconds[id] = [Int(boundary.timeIntervalSince1970): 3600]
+    precondition(!check(60))
     history = beforeIdleChecks
     var session = ["kCGSSessionOnConsoleKey": true, "kCGSessionLoginDoneKey": true]
     precondition(!ActivityModel.active(nil) && ActivityModel.active(session))
@@ -465,22 +520,37 @@ private struct ActivityPanel: View {
       defer { model = original }
       let example = ActivityModel(profile: temp)
       model = example
+      precondition(healthSummary() == "Waiting for first check")
+      example.markCheck(at: boundary, counted: false)
+      precondition(example.health(at: boundary) == "Last check added no time")
+      example.markCheck(at: boundary, counted: true)
+      precondition(example.health(at: boundary) == "Last check added time")
+      precondition(example.health(at: boundary.addingTimeInterval(20)).hasPrefix("Stale"))
+      precondition(example.health(at: boundary.addingTimeInterval(-1)).hasPrefix("Stale"))
       precondition(summary(from: boundary, to: boundary.addingTimeInterval(1))?.seconds == 5)
       example.configure { $0.enabled = false }
+      precondition(healthSummary() == "Paused")
       precondition(summary(from: .distantPast, to: .distantFuture) == nil)
       example.configure { $0.seconds[id] = nil }
       let reset = try ActivityHistory.load(file)
-      precondition(reset == ActivityHistory())
+      precondition(reset == ActivityHistory() && healthSummary() == "Off")
       let invalid = ActivityHistory(enabled: true, interval: 0)
       try JSONEncoder().encode(invalid).write(to: file, options: .atomic)
       let rejected = ActivityModel(profile: temp)
       precondition(!rejected.history.enabled && rejected.unreadable)
+      precondition(rejected.health(at: boundary).contains("unreadable"))
       try FileManager.default.removeItem(at: file)
       try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
       example.configure { $0.seconds[id] = [:]; $0.enabled = true }
       precondition(!example.history.enabled && !example.warning.isEmpty)
       example.configure { $0 = ActivityHistory() }
       precondition(example.history.seconds.isEmpty && !example.history.enabled)
+      precondition(example.needsRetry && healthSummary().contains("retry"))
+      try FileManager.default.removeItem(at: file)
+      try history.write(file)
+      example.terminating(Notification(name: NSApplication.willTerminateNotification))
+      let retried = try ActivityHistory.load(file)
+      precondition(!example.needsRetry && retried == ActivityHistory())
       history.prune(now: boundary.addingTimeInterval(Double(ActivityHistory.lifetime + 1)))
       precondition(history.seconds[id]?.isEmpty == true)
       print("App activity passed opt-in, allowlist, gaps, lock, idle, hourly split, storage, pause, clear and retention tests.")

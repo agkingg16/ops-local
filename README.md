@@ -58,7 +58,9 @@ can still invoke.
 ### Start with Home
 
 Right-click a meter, choose **Open dashboard**, then select **Home** beside
-**This Mac**. Use **Widgets** to show or hide AI sessions, Limits now, Git
+**This Mac**. While the dashboard is open, press **⌘1** for Home or **⌘2**
+for This Mac. The ellipsis menu on either tab includes **Quick start** and
+**Privacy guide**. Use **Widgets** to show or hide AI sessions, Limits now, Git
 activity, This Mac, App activity and Workflow results. Keep at least one.
 **Show all** restores visibility. Click a summary to open its details.
 Hiding a widget leaves its source settings alone.
@@ -73,6 +75,9 @@ remains to open it. Searches stay on this Mac. **Ask AI** is a separate action.
 Refresh the overview with **⌘R**. It refreshes about once a minute while
 active. Home uses available readings and can recount selected Git folders.
 Refreshing Home does not force a provider check or a transcript scan.
+Use **Widgets → Move to first position** to put a summary at the top.
+**Single column** gives each widget the full width. **Restore Home layout**
+resets only the arrangement and visibility of Home widgets.
 
 ### Choose what runs in the background
 
@@ -91,23 +96,42 @@ These settings are independent. A slower cadence can leave gaps. Sleeping
 or quitting the Mac can also leave gaps. To start the default profile at
 login, choose **Open at Login** in the meter’s right-click menu.
 
+If you see a warning after turning a source off, the previous setting can
+return on relaunch. Check free space and write access to the profile, then
+use the [retry control for that source](PRIVACY.md#if-a-stop-or-removal-fails)
+before quitting.
+
 ### Inspect session totals and estimated costs
 
-In **Session activity**, choose Claude Code or Codex. Press **⇧⌘G** in the
-folder picker to enter `~/.claude/projects` or `~/.codex/sessions`, or choose
-your own corresponding local folder. Select only a folder you control.
-After enabling collection, use **Read now** for an extra scan. Group by model
-or project, filter labels, and select 24 hours, 7 days or 30 days.
+In **Session activity**, select a provider and click **Choose folder…**.
+Press **⇧⌘G** in the picker to enter the suggested path, or choose a trusted
+local session folder of your own. Turn on **Collect while open** for each
+provider separately. Use **Read now** for an extra scan.
 
-- Claude Code counts distinct assistant message IDs and includes reported
-  cache reads and writes in input tokens. Codex counts the last response at
-  distinct cumulative checkpoints. Neither reader reconstructs missing usage.
+| Provider | Suggested folder | What counts |
+| --- | --- | --- |
+| Claude Code | `~/.claude/projects` | Distinct assistant message IDs. Input includes reported cache reads and writes. |
+| Codex | `~/.codex/sessions` | Last response at each distinct cumulative checkpoint. |
+| Antigravity CLI | `~/.gemini/antigravity-cli/brain` | Completed model planner responses by session and step index. Cache and reasoning counts aren’t added separately. Project labels are unavailable. |
+
+The Antigravity reader looks for `transcript.jsonl` and `transcript_full.jsonl`
+under each UUID session’s `.system_generated/logs` directory. This local
+reader works independently of Antigravity quota checks. If you replace a
+session folder or upgrade from settings without a saved folder identity,
+choose the folder again and re-enable collection.
+
+Group by model or project, filter labels, and select 24 hours, 7 days or
+30 days. Treat totals as provisional when Home shows **Partial**. A scan
+may still be running, or its results may be stale or incomplete. Check the
+last read time and the incomplete and priced event counts in **Session
+activity**. Conflicting duplicates contribute no tokens or cost.
+
 - Counts require both input and output. Missing model or project names
   appear as unknown. Working folders with equal final names are grouped.
   Sessions and tokens cannot establish who authored a commit.
 - Choose **Set rate** beside a model and enter effective input and output
   rates in USD per million tokens. Use **Edit rate** to change or clear them.
-  The estimate applies the current rates to all visible dates. Check the priced event count before comparing with a bill.
+  The estimate applies the current rates to all visible dates.
 
 The scanner uses recognized local JSONL files from the last 30 days. Each
 pass is bounded to 24,000 directory entries, 4,096 candidate files, 128 MiB
@@ -121,7 +145,8 @@ before enabling this reader.
 Right-click a meter and open **Conversation archive…**. Choose **Add text**,
 enter a title and paste the text you want to retain. Review the excerpt for
 sensitive content. Check the consent box and click **Save clipping** for each
-entry. Search titles and text inside the archive. To remove one entry,
+entry. If you close the archive or quit with an unsaved draft, you can cancel
+to keep editing. Search titles and text inside the archive. To remove one entry,
 select it, choose **Delete clipping…** and confirm. This is a manual library. Ask AI neither saves replies into it nor uses it as context.
 
 Each profile can hold up to 100 entries. Titles allow up to 100 characters.
@@ -209,6 +234,19 @@ Use the arrows above the graph to visit earlier or later periods with saved
 readings. The dates stay fixed as new samples arrive. Choose **Back to now**
 to resume following the latest readings.
 
+### Choose how long to keep hardware history
+
+Open the dashboard’s ellipsis menu and choose **Hardware history**.
+The default is **Keep indefinitely**. To expire old samples, choose
+**Keep 30 days**, **Keep 90 days** or **Keep 365 days** and confirm.
+Shortening retention can permanently remove earlier readings. Export a
+hardware report first if you need a summary.
+
+Cleanup runs in batches as new samples are saved. Older readings may
+remain for a while. If cleanup pauses after a clock change, check the
+Mac’s date and time before reviewing the retention setting. **Clear
+history…** removes hardware samples without changing your chosen policy.
+
 ### Explore your timeline
 
 Select **Timeline** on the dashboard or right-click a meter. Pick a date
@@ -221,6 +259,14 @@ Commit counts appear for folders you explicitly choose. If you opt into
 AI quota history, the timeline marks recorded hourly peaks of weekly
 limits. A peak is a point-in-time quota reading. Events in the same
 interval do not establish authorship or explain what caused a spike.
+
+Use **App activity…** and **Workflow results…** to connect optional sources.
+App estimates use the latest sampled totals grouped by the start of each
+saved hour. Workflow results use the run’s finish time. Partial or unknown
+outcomes and rejected files can mark a period incomplete. The timeline
+doesn’t assign undated errors to a particular run. Expand a row to check for
+missing coverage. **Hide empty intervals** keeps rows with only app time
+or workflow results.
 
 ### Connect local Git folders
 
@@ -258,14 +304,30 @@ reports** removes snapshots and resets report scheduling for this profile.
 
 ### Set up your dashboard
 
-Open **Customize** to hide or reorder tiles, choose two to four columns,
-switch between sent and received traffic, or hide the AI connections.
+Right-click a meter and choose **Customize dashboard…** to hide or reorder
+tiles, choose two to four columns, switch between sent and received traffic,
+or hide the AI connections.
 Dashboard choices are saved per profile and are independent of the menu bar.
+Use **Restore Mac layout** to reset the hardware view while keeping Home.
 The CSV report lets you select sent and received rates separately.
 
-Open **Diagnostics** for current hardware availability, history write status
-and optional tool detection. A tool being installed does not prove sign-in.
-The dashboard also warns when history cannot be saved.
+To reuse a layout in another profile, right-click a meter and choose
+**Dashboard layouts…** or use **Layouts…** in Customize dashboard.
+Choose **Export current…** in the first profile.
+In the other profile, choose **Import…** and preview the JSON file (up to
+4 KB). You can also use **Preview preset** to try **Mac essentials**,
+**Development** or **Default**. Review both Home and This Mac, then choose
+**Apply layout**. **Undo layout** restores the previous layout until your
+next layout change or quit. Exports contain display choices only. They
+leave source selections, history, pill settings and menu meters behind.
+
+Open **Diagnostics** to check hardware availability and history writes.
+Under **Activity collection**, inspect app, workflow and session checks.
+A recent app check can add no time. A completed workflow scan can return
+no results. Choose **Manage…** to review the source. These summaries use
+the latest available state without starting a scan. Under **Optional AI
+tools**, use **Check files** after installing a CLI. Sign-in and account
+limits require separate checks.
 
 **Alerts** lets you enable individual CPU, memory, disk, temperature and
 low-battery thresholds. All start off. After ten seconds of sustained
@@ -291,9 +353,15 @@ reset with at least a day elapsed. Duet does not supply that projection.
 Open **Pill settings…** and enable **Show pill**. Choose Icons, Compact or
 Expanded and show Used or Left. Select and reorder providers, change colors,
 set the warning percentage used, choose the appearance and background opacity,
-and toggle **Keep on top**. The selected limit is shared with AI usage.
-Drag the dotted handle to move the pill or use **Reset position**. Hover over
-a gauge for details and click it to open that provider. The × hides the pill.
+and toggle **Keep on top**.
+
+Choose a **Default limit** for the pill and AI usage. Beside each provider,
+keep **Default** or pick a specific window. For example, select a 5-hour
+default and choose the weekly window for Duet, which only reports weekly
+usage. **Use default for all** clears overrides. Visibility checkboxes affect
+only the pill. Hover over a gauge to confirm its window and reset time.
+Drag the dotted handle to move the pill or use **Reset position**.
+Click a gauge to open that provider. The × hides the pill.
 The pill can stay visible after closing the dashboard. Hiding it never
 disables checks or clears history.
 
@@ -360,7 +428,7 @@ space. The history chart leaves missing adjusted readings blank.
 ## What you get
 
 - CPU, RAM, storage, GPU, network, battery, temperature and fan meters, with recent graphs. The menu sampler runs about every two seconds and checks sensors about every five seconds.
-- Local numeric history, one sample per minute while running. The dashboard has one-hour, one-day, one-week and 30-day windows. Version 0.2.0 keeps saved samples until you explicitly clear them. Data already pruned by earlier versions cannot be recovered from the app. The dashboard menu includes Clear history.
+- Local numeric history, one sample per minute while running. The dashboard has one-hour, one-day, one-week and 30-day windows. Samples stay until you clear them or enable [automatic expiry](#choose-how-long-to-keep-hardware-history). Data already pruned by earlier versions cannot be recovered from the app. The dashboard menu includes Clear history.
 - Process names for the live top CPU and memory lists only. Network measurements use cumulative interface counters, never packet contents. Hardware support varies. CPU and GPU temperature keys are currently mapped for M5-family systems. Missing sensors appear as unavailable.
 - Optional AI usage. **Codex** and **Gemini via Google Antigravity** use the signed-in command-line tools on your Mac when you click Check usage or enable automatic checks. Choose a trusted installation if discovery fails. Saved paths persist across launches. Codex uses the same choice for quota and Ask AI. The Claude Code choice controls Ask AI, independently of the status-line snapshot. **Use automatic** forgets a choice. A missing saved tool fails closed. The five-hour timer comes from the reported reset deadline. A full rolling window is marked ready only while its reading is fresh. The Gemini web app has separate limits. [Claude Code setup](CLAUDE_CODE.md) uses an opt-in local status line.
 - **Ask AI** previews a request before sending it to Codex, Claude Code or a local model. A CPU and memory summary is optional. Use Copy for another AI to handle other services yourself. Check usage and Ask AI are separate. Only Ask AI submits a prompt, which can use allowance or incur charges. Some CLI versions and organization policies may block these features.

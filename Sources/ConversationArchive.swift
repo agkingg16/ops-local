@@ -290,8 +290,21 @@ private struct ArchivePanel: View {
     window.makeKeyAndOrderFront(nil)
   }
 
+  static func allowQuit() -> Bool {
+    guard let archive = active, archive.session.hasDraft else { return true }
+    show()
+    return archive.mayDiscard { archive.confirmDiscard() }
+  }
+
+  private func mayDiscard(_ confirm: () -> Bool) -> Bool {
+    !session.hasDraft || confirm()
+  }
+
   func windowShouldClose(_ sender: NSWindow) -> Bool {
-    guard session.hasDraft else { return true }
+    mayDiscard { confirmDiscard() }
+  }
+
+  private func confirmDiscard() -> Bool {
     let alert = NSAlert()
     alert.messageText = "Discard this draft?"
     alert.informativeText = "Closing the archive clears your unsaved title and text."
@@ -420,9 +433,12 @@ private struct ArchivePanel: View {
     let preview = ConversationArchive(folder: other)
     let state = preview.session
     preview.window.contentView?.layoutSubtreeIfNeeded()
+    precondition(preview.mayDiscard { preconditionFailure("Unexpected prompt") })
     state.begin()
     state.title = "Synthetic"
     state.text = "Draft"
+    precondition(!preview.mayDiscard { false } && state.text == "Draft")
+    precondition(preview.mayDiscard { true })
     state.consent = true
     preview.window.contentView?.layoutSubtreeIfNeeded()
     try destination.replace([first])

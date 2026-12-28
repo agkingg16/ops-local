@@ -444,6 +444,7 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     open.target = self
     menu.addItem(open)
     for (name, action) in [("Profiles…", #selector(profileWindow)),
+                           ("Dashboard layouts…", #selector(layoutWindow)),
                            ("Timeline…", #selector(timelineWindow)),
                            ("Git activity…", #selector(gitWindow)),
                            ("Reports…", #selector(reportsWindow)),
@@ -489,6 +490,7 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
   @objc private func pillWindow() { MainActor.assumeIsolated { QuotaDashboard.showPillSettings() } }
   @objc private func collectionWindow() { MainActor.assumeIsolated { BackgroundCollection.shared.show() } }
   @objc private func resultsWindow() { MainActor.assumeIsolated { WorkflowResults.show() } }
+  @objc private func layoutWindow() { MainActor.assumeIsolated { LayoutTransfer.show() } }
   @objc private func profileWindow() { MainActor.assumeIsolated { ProfilePicker.show() } }
   @objc private func appWindow() { MainActor.assumeIsolated { AppActivity.show() } }
   @objc private func archiveWindow() { MainActor.assumeIsolated { ConversationArchive.show() } }
@@ -551,6 +553,14 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
       alert.runModal()
     }
   }
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    MainActor.assumeIsolated {
+      guard ConversationArchive.allowQuit() else { return .terminateCancel }
+      QuotaProcess.shutdown()
+      return .terminateNow
+    }
+  }
+
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
   {
     openStats()

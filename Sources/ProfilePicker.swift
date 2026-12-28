@@ -123,7 +123,7 @@ private struct ProfileDirectory {
 
 @MainActor final class ProfilePicker: ObservableObject {
   private static let shared = ProfilePicker(
-    root: profileName == nil ? liveState : liveState.deletingLastPathComponent().deletingLastPathComponent(),
+    root: profilePickerRoot,
     current: profileName)
   private let directory: ProfileDirectory
   fileprivate let current: String?

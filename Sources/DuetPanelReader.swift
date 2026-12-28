@@ -34,17 +34,20 @@ enum DuetPanelReader {
     return Double(unique)
   }
 
-  static func read() throws -> Double {
+  static func read(permit: QuotaReadPermit? = nil) throws -> Double {
+    try permit?.check()
     guard AXIsProcessTrusted() else { throw PanelReadError.permission }
     guard let pid = NSRunningApplication.runningApplications(withBundleIdentifier: "com.anthropic.aibo.macOS").first?.processIdentifier, pid > 0
     else { throw PanelReadError.closed }
     let app = AXUIElementCreateApplication(pid)
     let deadline = ContinuousClock.now + .seconds(4)
     func get(_ node: AXUIElement, _ key: String) throws -> CFTypeRef? {
+      try permit?.check()
       guard ContinuousClock.now < deadline, AXUIElementSetMessagingTimeout(node, 0.35) == .success else {
         throw PanelReadError.incomplete
       }
       var value: CFTypeRef?
+      try permit?.check()
       let status = AXUIElementCopyAttributeValue(node, key as CFString, &value)
       guard ContinuousClock.now < deadline else { throw PanelReadError.incomplete }
       switch status {

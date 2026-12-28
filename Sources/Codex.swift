@@ -66,13 +66,15 @@ enum CodexConnector {
 
   static func read(
     executable: URL? = nil, explicitSelection: Bool = false,
+    permit: QuotaReadPermit? = nil,
     completion: @escaping @MainActor @Sendable (Result<CodexUsage, CodexError>) -> Void
   ) {
     DispatchQueue.global(qos: .utility).async {
       let result: Result<CodexUsage, CodexError>
       do {
+        try permit?.check()
         guard let file = detect(executable: executable) else { throw CodexError.missing }
-        result = .success(try fetch(file, explicitSelection: explicitSelection))
+        result = .success(try fetch(file, explicitSelection: explicitSelection, permit: permit))
       } catch {
         result = .failure(error as? CodexError ?? .unavailable)
       }
@@ -137,13 +139,15 @@ enum CodexConnector {
     return CodexUsage(windows: windows, observedAt: Date(), resetCredits: credits)
   }
 
-  static func fetch(_ executable: URL, timeout: TimeInterval = 15, explicitSelection: Bool = false)
+  static func fetch(_ executable: URL, timeout: TimeInterval = 15, explicitSelection: Bool = false,
+                    permit: QuotaReadPermit? = nil)
     throws -> CodexUsage
   {
     let child: QuotaProcess
     do {
       child = try QuotaProcess(
-        executable, ["app-server"], timeout: timeout, explicitSelection: explicitSelection)
+        executable, ["app-server"], timeout: timeout, explicitSelection: explicitSelection,
+        permit: permit)
     } catch {
       throw CodexError.launch
     }
@@ -186,10 +190,79 @@ enum CodexConnector {
   }
 }
 
+// Each check has its own permit. Keep the last cancellation check and
+// posix_spawn ordered with respect to opt-out. Never hold the lock while
+// resolving a path, waiting on a helper or contacting a provider.
+final class QuotaReadPermit: @unchecked Sendable {
+  private let lock = NSLock()
+  private var stopped = false
+  private let canonical: String?
+
+  init(canonical: String? = nil) { self.canonical = canonical }
+  func cancel() { lock.withLock { stopped = true } }
+  var cancelled: Bool { lock.withLock { stopped } }
+  func check() throws {
+    if cancelled { throw CancellationError() }
+  }
+  func validate(_ command: URL) throws {
+    try check()
+    if let canonical, command.resolvingSymlinksInPath().path != canonical {
+      throw CancellationError()
+    }
+  }
+  func launching<T>(_ command: URL, _ launch: () throws -> T) throws -> T {
+    try validate(command)
+    return try whileAllowed(launch)
+  }
+
+  func whileAllowed<T>(_ action: () throws -> T) throws -> T {
+    try lock.withLock {
+      guard !stopped else { throw CancellationError() }
+      return try action()
+    }
+  }
+}
+
+// Process-wide quit gate for automatic checks, manual checks and Ask.
+// Owners keep exclusive reaping responsibility. Never retain raw PIDs here.
+private final class CLILifetime: @unchecked Sendable {
+  private let lock = NSLock()
+  private var quitting = false
+  private let running = DispatchGroup()
+
+  func whileOpen<T>(_ action: () throws -> T) throws -> T {
+    try lock.withLock {
+      guard !quitting else { throw CancellationError() }
+      return try action()
+    }
+  }
+
+  func launch(_ action: () -> Int32) throws -> Int32 {
+    // Count a launch before entering the kernel. A slow executable must
+    // never hold the quit lock or delay cancellation of another worker.
+    try whileOpen { running.enter() }
+    let code = action()
+    if code != 0 { running.leave() }
+    return code
+  }
+
+  func finished() { running.leave() }
+
+  func shutdown() -> Bool {
+    lock.withLock { quitting = true }
+    // Workers poll at most 100 ms at a time, with two 200 ms stop graces.
+    return running.wait(timeout: .now() + .seconds(1)) == .success
+  }
+}
+
 // One short-lived child per user request. Blocking work runs off the main
 // thread. Bounded reads avoid both stalled helpers and unbounded output.
 final class QuotaProcess {
   enum Failure: Error { case timeout, tooLarge, io }
+  private static let lifetime = CLILifetime()
+  @discardableResult static func shutdown() -> Bool { lifetime.shutdown() }
+
+  private let permit: QuotaReadPermit?
   private let input = Pipe(), output = Pipe()
   private let deadline: DispatchTime
   private let directory: URL
@@ -247,9 +320,12 @@ final class QuotaProcess {
 
   init(
     _ executable: URL, _ arguments: [String], timeout: TimeInterval, explicitSelection: Bool = false,
-    checkCancellation: @escaping () throws -> Void = {}
+    permit: QuotaReadPermit? = nil, checkCancellation: @escaping () throws -> Void = {}
   ) throws {
-    self.checkCancellation = checkCancellation
+    self.permit = permit
+    self.checkCancellation = { try permit?.check(); try checkCancellation() }
+    try Self.lifetime.whileOpen {}
+    try permit?.validate(executable)
     try checkCancellation()
     deadline = DispatchTime.now() + timeout
     let node = try Self.adjacentNode(executable, explicitSelection: explicitSelection)
@@ -275,7 +351,7 @@ final class QuotaProcess {
     do {
       try checkActive()
       child = try spawn(node ?? executable, node == nil ? arguments : [executable.path] + arguments,
-                        environment: environment)
+                        environment: environment, permit: permit, command: executable)
       try? input.fileHandleForReading.close()
       try? output.fileHandleForWriting.close()
     } catch {
@@ -284,7 +360,8 @@ final class QuotaProcess {
     }
   }
 
-  private func spawn(_ executable: URL, _ arguments: [String], environment: [String: String]) throws -> pid_t {
+  private func spawn(_ executable: URL, _ arguments: [String], environment: [String: String],
+                     permit: QuotaReadPermit?, command: URL) throws -> pid_t {
     var actions: posix_spawn_file_actions_t?
     guard posix_spawn_file_actions_init(&actions) == 0 else { throw Failure.io }
     defer { posix_spawn_file_actions_destroy(&actions) }
@@ -296,7 +373,11 @@ final class QuotaProcess {
     // Use the spelling available in the macOS 14 SDK as well as newer SDKs.
     guard inputFD > STDERR_FILENO, outputFD > STDERR_FILENO,
       posix_spawn_file_actions_addchdir_np(&actions, directory.path) == 0,
-      posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT)) == 0,
+      // Establish the private group before the wrapper can fork. A zero
+      // pgroup with SETPGROUP makes the spawned PID the new group ID.
+      posix_spawnattr_setpgroup(&attributes, 0) == 0,
+      posix_spawnattr_setflags(&attributes,
+        Int16(POSIX_SPAWN_CLOEXEC_DEFAULT) | Int16(POSIX_SPAWN_SETPGROUP)) == 0,
       posix_spawn_file_actions_adddup2(&actions, inputFD, STDIN_FILENO) == 0,
       posix_spawn_file_actions_adddup2(&actions, outputFD, STDOUT_FILENO) == 0,
       posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0,
@@ -311,12 +392,15 @@ final class QuotaProcess {
     env.append(nil)
     var pid: pid_t = 0
     try checkActive()
-    guard posix_spawn(&pid, executable.path, &actions, &attributes, &argv, &env) == 0,
-      pid > 1 else { throw Failure.io }
+    func launch() -> Int32 { posix_spawn(&pid, executable.path, &actions, &attributes, &argv, &env) }
+    func trackedLaunch() throws -> Int32 { try Self.lifetime.launch(launch) }
+    let code = try permit?.launching(command, trackedLaunch) ?? trackedLaunch()
+    guard code == 0, pid > 1 else { throw Failure.io }
     return pid
   }
 
   private func checkActive() throws {
+    try Self.lifetime.whileOpen {}
     try checkCancellation()
     guard DispatchTime.now() < deadline else { throw Failure.timeout }
   }
@@ -339,8 +423,16 @@ final class QuotaProcess {
       var offset = 0
       while offset < bytes.count {
         try checkActive()
-        let sent = Darwin.write(fd, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
-        if sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        // Only the nonblocking syscall is serialized with revocation.
+        // Capture errno before releasing either lock. Wait outside both.
+        func writeOnce() throws -> (Int, Int32) {
+          try Self.lifetime.whileOpen {
+            let n = Darwin.write(fd, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
+            return (n, errno)
+          }
+        }
+        let (sent, error) = try permit?.whileAllowed(writeOnce) ?? writeOnce()
+        if sent < 0 && (error == EAGAIN || error == EWOULDBLOCK || error == EINTR) {
           usleep(5_000)
           continue
         }
@@ -383,6 +475,17 @@ final class QuotaProcess {
 
   private func reapIfExited() throws -> Bool {
     guard let pid = child else { return true }
+    // Observe exit without releasing the leader's PID. A wrapper can
+    // exit first, leaving a worker (even one ignoring TERM) in its group.
+    // Only this runner waits on this PID. Never signal after reaping it.
+    var info = siginfo_t()
+    while waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT) != 0 {
+      if errno == EINTR { continue }
+      if errno == ECHILD { child = nil }
+      throw Failure.io
+    }
+    guard info.si_pid == pid else { return false }
+    signalGroup(pid, SIGKILL)
     var code: Int32 = 0
     while true {
       switch waitpid(pid, &code, WNOHANG) {
@@ -399,11 +502,18 @@ final class QuotaProcess {
     }
   }
 
+  private func signalGroup(_ pid: pid_t, _ signal: Int32) {
+    // The spawn attributes guarantee group ownership even if the leader
+    // has become a zombie and getpgid(pid) no longer returns its group.
+    guard pid > 1, pid == child, pid != getpgrp() else { return }
+    kill(-pid, signal)
+  }
+
   private func stopIfOwned(_ signal: Int32) {
     // This thread is the only waiter. Even if the child just exited,
     // its unreaped PID remains reserved until this runner waits for it.
     guard (try? reapIfExited()) == false, let pid = child else { return }
-    kill(pid, signal)
+    signalGroup(pid, signal)
     let grace = DispatchTime.now() + .milliseconds(200)
     while DispatchTime.now() < grace && (try? reapIfExited()) == false {
       usleep(10_000)
@@ -426,9 +536,11 @@ final class QuotaProcess {
         var code: Int32 = 0
         while waitpid(pid, &code, 0) < 0 && errno == EINTR {}
         try? FileManager.default.removeItem(at: scratch)
+        QuotaProcess.lifetime.finished()
       }
     } else {
       try? FileManager.default.removeItem(at: scratch)
+      Self.lifetime.finished()
     }
   }
 }
