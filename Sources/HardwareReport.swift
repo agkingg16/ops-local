@@ -72,13 +72,18 @@ enum ReportWindow {
 
   static func show(_ chart: History.Chart, selection: Set<Widget>) {
     guard let report = HardwareReport(chart) else { NSSound.beep(); return }
-    let panel = window ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 735, height: 520),
+    let panel = window ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 735, height: 540),
       styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
     panel.isRestorable = false
     panel.isReleasedWhenClosed = false
     panel.title = "Hardware report · Ops Local"
     panel.contentMinSize = NSSize(width: 690, height: 440)
-    panel.contentView = NSHostingView(rootView: HardwareReportView(report: report, selected: selection))
+    let host = NSHostingView(rootView: HardwareReportView(report: report, selected: selection))
+    // A scroll view has no useful intrinsic height for a resizable AppKit window.
+    host.sizingOptions = []
+    let size = panel.contentLayoutRect.size
+    panel.contentView = host
+    panel.setContentSize(size)
     if window == nil { panel.center() }
     window = panel
     panel.makeKeyAndOrderFront(nil)
@@ -98,7 +103,7 @@ private struct HardwareReportView: View {
     guard panel.runModal() == .OK, let url = panel.url else { return }
     do {
       try Data(report.csv(selected).utf8).write(to: url, options: .atomic)
-      notice = "Saved \(selected.count) metrics."
+      notice = selected.count == 1 ? "Saved one metric." : "Saved \(selected.count) metrics."
     } catch { notice = "Couldn’t save the report. Choose a writable folder." }
   }
 
@@ -107,7 +112,9 @@ private struct HardwareReportView: View {
       Text("Hardware report").font(.title.bold())
       Text("\(report.first.formatted(date: .abbreviated, time: .standard)) – \(report.last.formatted(date: .abbreviated, time: .standard))")
         .monospacedDigit()
-      Text("Snapshot of \(report.samples) saved samples. Choose which metrics to include in the CSV.")
+      Text(report.samples == 1
+        ? "One saved sample. Choose which metrics to include in the CSV."
+        : "\(report.samples) saved samples. Choose which metrics to include in the CSV.")
         .foregroundStyle(.secondary)
       ScrollView {
         Grid(alignment: .trailing, horizontalSpacing: 14, verticalSpacing: 9) {
