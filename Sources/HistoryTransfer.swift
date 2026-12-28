@@ -1,6 +1,9 @@
 import AppKit
 import CryptoKit
 import Darwin
+#if OPS_TEST
+import SQLite3
+#endif
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -21,10 +24,11 @@ private enum HistoryFile {
     let sha256: String
   }
   enum Failure: LocalizedError {
-    case range, invalid, empty, changed, write
+    case range, invalid, empty, changed, write, noValidReadings
     var errorDescription: String? {
       switch self {
       case .range: return "Use a version 1 file or choose a period up to 365 days ending no later than now."
+      case .noValidReadings: return "All saved readings in this period are invalid. No file was exported."
       case .empty: return "No samples in this period. Try a different date range."
       case .invalid: return "Choose an intact Ops Local hardware history file up to 768 MiB."
       case .changed: return "The file changed after preview. Preview it again before importing."
@@ -55,8 +59,19 @@ private enum HistoryFile {
     return encoder
   }
 
+  // Omission counts describe this operation only. Keep the file format unchanged.
+  struct Export: Sendable {
+    let summary: Summary
+    let omittedReadings, omittedMinutes: Int
+    var notice: String {
+      let saved = "Exported \(summary.count.formatted()) samples."
+      guard omittedReadings > 0 || omittedMinutes > 0 else { return saved }
+      return saved + " Invalid readings omitted · \(omittedReadings). Minutes with no valid readings · \(omittedMinutes)."
+    }
+  }
+
   static func export(_ history: History, to url: URL, from: Int, through: Int,
-    progress: (Int) -> Void = { _ in }) throws -> Summary {
+    progress: (Int) -> Void = { _ in }) throws -> Export {
     let header = Header(version: 1, from: from, through: through)
     try header.validate(now: Int(Date().timeIntervalSince1970))
     let files = FileManager.default
@@ -71,6 +86,7 @@ private enum HistoryFile {
     let coder = encoder()
     var state = SequenceCheck()
     var buffer = Data(), size = 0
+    var omittedReadings = 0, omittedMinutes = 0
     func emit(_ item: some Encodable) throws {
       var line = try coder.encode(item)
       line.append(10)
@@ -88,17 +104,22 @@ private enum HistoryFile {
     // the user clears history while we encode the archive.
     try history.exportSamples(from: from, through: through) { row in
       try Task.checkCancellation()
-      try state.check(row, header: header)
-      try emit(row)
+      let valid = row.values.filter { History.validReading($0.value, key: $0.key, at: row.at) }
+      omittedReadings += row.values.count - valid.count
+      guard !valid.isEmpty else { omittedMinutes += 1; return }
+      let cleaned = History.ImportRow(at: row.at, values: valid)
+      try state.check(cleaned, header: header)
+      try emit(cleaned)
       if state.count == 1 || state.count.isMultiple(of: 4096) { progress(state.count) }
     }
+    if state.count == 0 && omittedMinutes > 0 { throw Failure.noValidReadings }
     let result = try state.summary()
     try emit(result)
     try file.write(contentsOf: buffer)
     try file.synchronize()
     try file.close()
     guard rename(temp.path, url.path) == 0 else { throw Failure.write }
-    return result
+    return Export(summary: result, omittedReadings: omittedReadings, omittedMinutes: omittedMinutes)
   }
 
   static func read(_ url: URL, add: (History.ImportRow) throws -> Void = { _ in }) throws -> Summary {
@@ -146,8 +167,8 @@ private enum HistoryFile {
     return footer
   }
 
-  static func merge(_ history: History, url: URL, preview: Summary) throws -> String {
-    let result = try history.importSamples { add in
+  static func merge(_ history: History, url: URL, preview: Summary, generation: UUID) throws -> String {
+    let result = try history.importSamples(generation: generation) { add in
       // Revalidate while staging. Any mismatch prevents the final merge.
       guard try read(url, add: add) == preview else { throw Failure.changed }
     }
@@ -160,10 +181,15 @@ private enum HistoryFile {
 
 @MainActor enum HistoryTransfer {
   private static var window: NSWindow?
+  static var profileLabel: String { profileName.map { "Profile “\($0)”" } ?? "Default profile" }
+  fileprivate static func owns(_ object: Any?) -> Bool {
+    window != nil && (object as? NSWindow) === window
+  }
+
   static func show() {
     if window == nil {
       let panel = NSWindow(contentViewController: NSHostingController(rootView: HistoryFilesView()))
-      panel.title = "Hardware history files"
+      panel.title = "Hardware history files · " + profileLabel
       panel.isReleasedWhenClosed = false
       panel.isRestorable = false
       panel.center()
@@ -174,13 +200,55 @@ private enum HistoryFile {
   }
 }
 
+@MainActor private final class ImportPreview: ObservableObject {
+  struct Selection {
+    let url: URL
+    let summary: HistoryFile.Summary
+    let generation: UUID
+  }
+
+  @Published private(set) var selection: Selection?
+  private var worker: Task<HistoryFile.Summary, Error>?
+  private var revision = 0
+
+  func begin(_ task: Task<HistoryFile.Summary, Error>) -> Int {
+    _ = dismiss()
+    worker = task
+    return revision
+  }
+
+  func finish(_ ticket: Int, selection: Selection?) -> Bool {
+    guard ticket == revision, worker != nil else { return false }
+    worker = nil
+    self.selection = selection
+    return true
+  }
+
+  @discardableResult
+  func dismiss() -> Bool {
+    let reading = worker != nil
+    revision &+= 1
+    worker?.cancel()
+    worker = nil
+    selection = nil
+    return reading
+  }
+}
+
 @MainActor private struct HistoryFilesView: View {
   @State private var start = Date().addingTimeInterval(-7 * 86400)
   @State private var end = Date()
   @State private var busy = false
   @State private var notice = ""
-  @State private var preview: HistoryFile.Summary?
-  @State private var selected: URL?
+  @StateObject private var preview = ImportPreview()
+
+  private func dismissPreview() {
+    if preview.dismiss() {
+      busy = false
+      notice = ""
+    }
+  }
+
   private var type: UTType { UTType(filenameExtension: "jsonl") ?? .data }
 
   private func export() {
@@ -192,6 +260,7 @@ private enum HistoryFile {
     }
     let panel = NSSavePanel()
     panel.allowedContentTypes = [type]
+    panel.message = "Export hardware history from " + HistoryTransfer.profileLabel
     panel.nameFieldStringValue = "Hardware History.jsonl"
     guard panel.runModal() == .OK, let url = panel.url else { return }
     busy = true
@@ -206,7 +275,9 @@ private enum HistoryFile {
             }
           }
         }.value
-        notice = "Exported \(result.count.formatted()) samples."
+        notice = result.notice
+      } catch History.Failure.storage {
+        notice = History.Failure.storage.localizedDescription
       } catch { notice = (error as? HistoryFile.Failure)?.localizedDescription ?? HistoryFile.Failure.write.localizedDescription }
     }
   }
@@ -216,31 +287,35 @@ private enum HistoryFile {
     panel.allowedContentTypes = [type]
     panel.resolvesAliases = false
     panel.prompt = "Preview"
+    panel.message = "Preview hardware history for " + HistoryTransfer.profileLabel
     guard panel.runModal() == .OK, let url = panel.url else { return }
     busy = true
     notice = "Checking hardware samples…"
+    let generation = History.shared.importGeneration
+    let worker = Task.detached(priority: .utility) { try HistoryFile.read(url) }
+    let ticket = preview.begin(worker)
     Task {
-      defer { busy = false }
-      do {
-        let checked = try await Task.detached(priority: .utility) { try HistoryFile.read(url) }.value
-        selected = url
-        preview = checked
-        notice = ""
-      } catch { notice = HistoryFile.Failure.invalid.localizedDescription }
+      let checked = try? await worker.value
+      let selected = checked.map { ImportPreview.Selection(url: url, summary: $0, generation: generation) }
+      guard preview.finish(ticket, selection: selected) else { return }
+      busy = false
+      notice = selected == nil ? HistoryFile.Failure.invalid.localizedDescription : ""
     }
   }
 
-  private func confirm(_ url: URL, _ summary: HistoryFile.Summary) {
+  private func confirm(_ selection: ImportPreview.Selection) {
     busy = true
-    selected = nil
-    preview = nil
+    preview.dismiss()
     notice = "Importing missing samples…"
     Task {
       defer { busy = false }
       do {
         notice = try await Task.detached(priority: .utility) {
-          try HistoryFile.merge(.shared, url: url, preview: summary)
+          try HistoryFile.merge(.shared, url: selection.url, preview: selection.summary,
+                                generation: selection.generation)
         }.value
+      } catch History.Failure.importCleared {
+        notice = History.Failure.importCleared.localizedDescription
       } catch History.Failure.importPaused {
         notice = "Check the clock and retention setting before importing."
       } catch HistoryFile.Failure.changed {
@@ -264,20 +339,29 @@ private enum HistoryFile {
       Divider()
       Text("Import missing minutes").font(.headline)
       Text("Preview before adding samples to this profile. Existing minutes are preserved. Samples older than your retention period are skipped.")
-      if let preview, let selected {
-        let first = Date(timeIntervalSince1970: Double(preview.first))
-        let last = Date(timeIntervalSince1970: Double(preview.last))
-        Text("\(preview.count.formatted()) samples · \(first.formatted()) – \(last.formatted())").bold()
+      if let preview = preview.selection {
+        let first = Date(timeIntervalSince1970: Double(preview.summary.first))
+        let last = Date(timeIntervalSince1970: Double(preview.summary.last))
+        Text(verbatim: preview.url.lastPathComponent).lineLimit(2).truncationMode(.middle)
+        Text(verbatim: "Destination · " + HistoryTransfer.profileLabel)
+        Text("\(preview.summary.count.formatted()) samples · \(first.formatted()) – \(last.formatted())").bold()
         Text("Only import files you trust. Added samples cannot be undone individually.")
         HStack {
-          Button("Cancel") { self.preview = nil; self.selected = nil }
+          Button("Cancel") { dismissPreview() }
           Spacer()
-          Button("Import missing minutes") { confirm(selected, preview) }.buttonStyle(.borderedProminent)
+          Button("Import missing minutes") { confirm(preview) }.buttonStyle(.borderedProminent)
         }
       } else { Button("Preview file…", action: choose) }
       if busy { ProgressView().controlSize(.small) }
       if !notice.isEmpty { Text(notice) }
-    }.disabled(busy).padding(20).frame(width: 480).fixedSize(horizontal: false, vertical: true)
+    }
+    .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+      if HistoryTransfer.owns(note.object) { dismissPreview() }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: Notification.Name("opsLocalHardwareWipeFinished"))) { _ in
+      dismissPreview()
+    }
+    .disabled(busy).padding(20).frame(width: 480).fixedSize(horizontal: false, vertical: true)
   }
 }
 
@@ -298,15 +382,25 @@ extension HistoryTransfer {
       clock = first + offset
       precondition(source.record(["at": clock, "cpu": 0.0, "ram": 22.5, "path": "private"]))
     }
-    let full = try HistoryFile.export(source, to: file, from: first, through: clock)
+    let full = try HistoryFile.export(source, to: file, from: first, through: clock).summary
     let data = try Data(contentsOf: file)
     precondition(full.count == 4 && full.first == first && full.last == clock)
     precondition(data.range(of: Data("private".utf8)) == nil)
     let preview = try HistoryFile.read(file)
     precondition(full == preview)
+    let session = ImportPreview()
+    let chosen = ImportPreview.Selection(url: file, summary: full, generation: target.importGeneration)
+    let firstRead = Task<HistoryFile.Summary, Error> { full }
+    let oldTicket = session.begin(firstRead)
+    precondition(session.dismiss() && firstRead.isCancelled)
+    let currentTicket = session.begin(Task { full })
+    precondition(!session.finish(oldTicket, selection: chosen) && session.selection == nil)
+    precondition(session.finish(currentTicket, selection: chosen) && session.selection?.url == file)
+    session.dismiss()
+    precondition(session.selection == nil)
     let other = try HistoryFile.export(source, to: file, from: first + 1, through: clock - 1)
-    precondition(other.count == 2)
-    precondition((try? HistoryFile.merge(target, url: file, preview: full)) == nil)
+    precondition(other.summary.count == 2)
+    precondition((try? HistoryFile.merge(target, url: file, preview: full, generation: target.importGeneration)) == nil)
     let empty = try target.rows(hours: 720)
     precondition(empty.isEmpty)
     for invalid in [Data(data.dropLast()), data + data, Data(repeating: 65, count: 4097),
@@ -318,9 +412,15 @@ extension HistoryTransfer {
     let link = base.appendingPathComponent("link.jsonl")
     try files.createSymbolicLink(at: link, withDestinationURL: file)
     precondition((try? HistoryFile.read(link)) == nil)
+    let stale = target.importGeneration
+    try target.wipe()
+    do {
+      _ = try HistoryFile.merge(target, url: file, preview: full, generation: stale)
+      preconditionFailure("A preview from before clear was accepted")
+    } catch History.Failure.importCleared {}
     precondition(target.record(["at": clock, "cpu": 99.0]))
-    _ = try HistoryFile.merge(target, url: file, preview: full)
-    _ = try HistoryFile.merge(target, url: file, preview: full)
+    _ = try HistoryFile.merge(target, url: file, preview: full, generation: target.importGeneration)
+    _ = try HistoryFile.merge(target, url: file, preview: full, generation: target.importGeneration)
     let latest = try target.rows(hours: 1)
     let early = try target.rows(from: first, through: first, keys: ["cpu"])
     precondition(latest.count == 3 && latest.last?["cpu"] as? Double == 99)
@@ -342,7 +442,28 @@ extension HistoryTransfer {
     }
     let afterWipe = try source.rows(hours: 720)
     let afterWipeFile = try Data(contentsOf: file)
-    precondition(afterWipe.isEmpty && snapshot == full && afterWipeFile == data)
+    precondition(afterWipe.isEmpty && snapshot.summary == full && afterWipeFile == data)
+    // A legacy invalid sensor must not discard valid readings in that minute.
+    let legacyFolder = base.appendingPathComponent("legacy")
+    let legacy = History(directory: legacyFolder, clock: { clock })
+    precondition(legacy.record(["at": clock, "cpu": 30, "gpu": -2]))
+    var db: OpaquePointer?
+    precondition(sqlite3_open(legacyFolder.appendingPathComponent("history.sqlite3").path, &db) == SQLITE_OK)
+    precondition(sqlite3_exec(db, """
+      UPDATE samples SET gpu = -2;
+      INSERT INTO samples(minute, at, cpu) VALUES (\(clock / 60 - 1), \(clock - 60), 150)
+      """, nil, nil, nil) == SQLITE_OK)
+    sqlite3_close(db)
+    do {
+      _ = try HistoryFile.export(legacy, to: file, from: clock - 60, through: clock - 60)
+      preconditionFailure("All-invalid export replaced an existing file")
+    } catch HistoryFile.Failure.noValidReadings {}
+    let retained = try Data(contentsOf: file)
+    precondition(retained == data)
+    let clean = try HistoryFile.export(legacy, to: file, from: clock - 60, through: clock)
+    precondition(clean.omittedReadings == 2 && clean.omittedMinutes == 1 && clean.summary.count == 1)
+    let checked = try HistoryFile.read(file) { row in precondition(row.values == ["cpu": 30]) }
+    precondition(checked == clean.summary)
     // Cross the 64 KiB read boundary in the middle of a sample.
     let many = History(directory: base.appendingPathComponent("many"), clock: { clock })
     _ = try many.importSamples { add in
@@ -352,7 +473,7 @@ extension HistoryTransfer {
     }
     let bulk = try HistoryFile.export(many, to: file, from: clock - 1600 * 60, through: clock)
     let bulkPreview = try HistoryFile.read(file)
-    precondition(bulk.count == 1600 && bulk == bulkPreview)
+    precondition(bulk.summary.count == 1600 && bulk.summary == bulkPreview)
     print("Hardware JSON Lines snapshot export, concurrent wipe, bounds, preview, tamper rollback and merge passed")
   }
 }

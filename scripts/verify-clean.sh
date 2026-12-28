@@ -92,12 +92,35 @@ if [[ -x scripts/install-local.sh ]]; then
         [[ $(stat -f '%i' "$target") == "$before" ]]
         profile="$work/home/Library/Application Support/Ops Local/Profiles/handoff-check"
         mkdir -p "$profile"
-        printf 'existing history marker\n' > "$profile/history-marker"
-        printf '%s\n' '{"history":true,"pill":false,"limit":10080}' > "$profile/quota-display.json"
+        # Preserve a legacy default profile and a customized named profile.
+        default_profile="$work/home/Library/Application Support/Ops Local"
+        printf '%s\n' '{"history":true,"pill":false,"limit":10080}' > "$default_profile/quota-display.json"
+        cat > "$profile/quota-display.json" <<'JSON'
+{"history":false,"pill":true,"limit":10080,"design":{"mode":"Icons","theme":"Dark","opacity":77,
+ "remaining":true,"order":["claude","codex"],"colors":{"codex":"Teal","claude":"Orange"}}}
+JSON
+        cat > "$profile/dashboard.json" <<'JSON'
+{"order":[1,0,2,3,4,5,6,7],"hidden":[2],"columns":3,"showAI":false,"sent":true,
+ "hiddenHome":["Git activity"],"homeList":true}
+JSON
+        # Seed the legacy samples schema directly, without starting the app.
+        isolated /usr/bin/sqlite3 -batch -bail "$profile/history.sqlite3" <<'SQL'
+CREATE TABLE samples (
+  minute INTEGER PRIMARY KEY, "at" INTEGER NOT NULL,
+  cpu REAL, user REAL, system REAL, load REAL, cores REAL, uptime REAL,
+  total REAL, ram REAL, ram_pct REAL, wired REAL, compressed REAL, swap REAL, swap_total REAL,
+  disk REAL, free REAL, disk_used REAL, read REAL, write REAL, download REAL, upload REAL, gpu REAL,
+  battery REAL, cpu_temp_c REAL, gpu_temp_c REAL, battery_temp_c REAL, ssd_temp_c REAL,
+  fan1_rpm REAL, fan2_rpm REAL, fan_count REAL, battery_health_pct REAL,
+  battery_cycle_count REAL, ssd_life_remaining_pct REAL, ssd_media_errors REAL,
+  ram_adjusted REAL, disk_available REAL, disk_reclaimable REAL
+) STRICT;
+INSERT INTO samples (minute, "at", cpu) VALUES (28000000, 1680000000, 24.5);
+SQL
         printf '%s\n' '{"claude":{"enabled":false,"minutes":5}}' > "$profile/collection.json"
         printf '%s\n' '{"setupGuideCompleted":true}' > "$profile/onboarding.json"
         printf '%s\n' '[]' > "$profile/archive.json"
-        (cd "$profile" && shasum -a 256 ./*.json) > "$work/before-upgrade.sha256"
+        (cd "$profile" && shasum -a 256 ./*.json ./history.sqlite3 ../../quota-display.json) > "$work/before-upgrade.sha256"
         # A local install must stay ad hoc even in a maintainer’s signing environment.
         isolated env OPS_SIGN_IDENTITY=unused-for-local-install scripts/install-local.sh --upgrade --no-open
         (cd "$profile" && shasum -a 256 -c "$work/before-upgrade.sha256")
@@ -107,7 +130,8 @@ if [[ -x scripts/install-local.sh ]]; then
         [[ ${#backups[@]} == 1 && $(stat -f '%i' "${backups[0]}") == "$before" ]]
         isolated codesign --verify --deep --strict "$target"
         isolated codesign --verify --deep --strict "${backups[0]}"
-        [[ $(cat "$profile/history-marker") == 'existing history marker' ]]
+        [[ $(isolated /usr/bin/sqlite3 -batch -bail -readonly "$profile/history.sqlite3" \
+            'PRAGMA integrity_check; SELECT cpu FROM samples WHERE minute = 28000000;') == $'ok\n24.5' ]]
         [[ -z $(find "$applications" -maxdepth 1 -name '.ops-local-install.*' -print) ]]
     fi
 fi

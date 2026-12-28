@@ -51,7 +51,7 @@ window placement and the optional login item.
 
 ## Home and local activity readers
 
-The following controls describe the 0.10.1 local preview. Closing a window
+The following controls describe the 0.10.2 local preview. Closing a window
 leaves enabled readers running. Quit each profile separately to stop its
 readers. A named profile has its own files under `Profiles/<name>/` inside
 the support folder. Profiles share the current macOS user’s permissions,
@@ -63,17 +63,27 @@ or its identity changes during launch, that copy stops before loading
 settings or starting collectors.
 
 Home combines current limits, session summaries, local Git counts, mean CPU,
-sampled app time and workflow counts. Search text filters visible summaries
-locally and stays in the current view. It is never submitted as an AI prompt.
-Hiding a widget leaves its source permissions and saved data in place.
+sampled app time and workflow counts. **Local questions** recognizes a
+fixed set of phrases and reads only visible widget summaries. Other searches
+filter those widgets. Search text stays in the view and is never saved as
+a question or sent to an AI provider. A period change can recount selected
+Git folders. Hiding a widget leaves its source permissions and saved data
+in place.
 
 | File in this profile | Saved locally | Stop or remove |
 | --- | --- | --- |
-| `collection.json` | Limit check switches, intervals, approved CLI paths and selection mode | Turn off each source in **Automatic checks…**. Disabling a CLI check clears its approval there. **Use automatic** separately forgets the explicit selection in `tools.json`. |
+| `collection.json` | Limit check switches and intervals. Codex and Antigravity approvals include the original and resolved CLI paths, selection mode, device and inode. | Turn off each source in **Automatic checks…**. Disabling a CLI check clears its approval there. **Use automatic** separately forgets the explicit selection in `tools.json`. |
 | `usage-claude.json`, `usage-codex.json`, `usage-antigravity.json` | Absolute session folder path, device and inode, enabled state, interval and model names with any manually entered rates | Pause to clear in-memory results. **Forget…** also removes the folder selection and rates. |
 | `gemini-sessions.json` | Gemini CLI folder path, device and inode, and collection switch | Turn off **Collect while open** to clear in-memory results. **Forget folder** removes the selection. |
 | `app-activity.json` | Selected bundle IDs, sampling choices and estimated seconds per hour | **Pause** retains totals. Remove an app to clear its rows or **Reset activity…** to clear all selected apps and totals. |
 | `workflow-results.json` | Folder path, device and inode, enabled state and cadence | **Pause** clears the view. **Clear** removes the selection and schedule. The source files stay in place. |
+
+Automatic Codex and Antigravity checks compare the installed tool with the
+saved approval before a check and before accepting its result. A mismatch
+or an older approval without a file identity requires you to review the
+installation and switch checks off and on again. Paths can reveal your
+username. File identity checks cannot detect every in-place edit or verify
+the publisher. Manual checks and **Ask AI** have separate controls.
 
 Session scans read JSONL bytes, which can include sensitive chat content.
 The Antigravity CLI reader includes the hidden `.system_generated/logs`
@@ -112,7 +122,12 @@ and result objects. The originating tools control source-file retention.
 - `dashboard.json` stores Home and Mac order, visibility, column choices,
   network direction and AI section visibility. **Export current…** in
   **Dashboard layouts…** saves these choices in JSON at the location you
-  select. It excludes profile names, paths, activity, accounts and collector
+  select. Version 1 contains only the dashboard layout. **Include pill
+  appearance in export** creates a version 2 file with mode, theme, opacity,
+  the Used or Left choice and provider colors. Color choices can reveal provider names.
+  **Apply pill appearance** is separate from **Apply layout** and leaves
+  pill visibility, position, provider order, limit windows and warnings alone.
+  Both formats exclude profile names, paths, activity, accounts and collector
   settings. An imported layout can show previously hidden summaries, including
   Git counts from already selected folders. It cannot select new sources.
   Delete exports separately, including copies in synced folders.
@@ -136,7 +151,11 @@ and result objects. The originating tools control source-file retention.
 - Timeline combines the selected profile’s hardware samples with optional
   local Git counts, saved weekly quota peaks, estimated time across selected
   apps and workflow outcomes. App and workflow summaries refresh when those
-  sources change. Timeline keeps no separate log.
+  sources change. **AI sessions** summarizes enabled Claude Code, Codex,
+  Antigravity CLI and Gemini CLI scans for the selected range within the
+  last 30 days. The summary uses existing in-memory indexes even when
+  collapsed. It updates when session sources change. Interval filters
+  affect the rows only. Timeline keeps no separate session index or log.
 - Git starts with no folders selected. `git-projects.json` stores absolute
   paths, which can contain your username, and the device and inode of each
   selected repository root and its `.git` directory. Older path-only entries
@@ -158,9 +177,9 @@ and result objects. The originating tools control source-file retention.
   reads. When a schedule reaches its storage limit, only a newer period
   can replace a saved report. A clock or time zone change can pause saving
   for that schedule without deleting existing snapshots.
-  App time and workflow results in **Open in Timeline** come from the
-  current sources and are excluded from the saved report. Hardware comparisons
-  use adjacent saved snapshots. Unsaved previews read both periods from
+  App time, workflow results and AI sessions in **Open in Timeline** come
+  from the current sources and are excluded from the saved report. Hardware
+  comparisons use adjacent saved snapshots. Unsaved previews read both periods from
   local hardware history. Neither comparison reads a second period of Git data.
   Saved snapshots survive forgetting a repository and clearing hardware
   history. **Clear reports** removes reports and resets the schedule.
@@ -174,10 +193,13 @@ characteristics. It excludes profile names, process names, AI activity,
 Git data and settings. The checksum helps detect damage. It cannot
 authenticate the file’s creator.
 
-Previewing reads the file without adding samples. **Import missing minutes**
-checks the file again and adds eligible minutes to this profile’s hardware
-history. Existing minutes are preserved. Imported readings mix with local
-samples in charts and future reports. There is no per-import undo. Clearing
+Previewing reads the file without adding samples. Check the filename and
+destination profile before choosing **Import missing minutes**. Ops Local
+checks the file again and skips samples outside the destination’s current
+retention period. A changed file or a history clear after preview invalidates
+the import. Clearing history during staging also prevents the older import
+from putting samples back. Existing minutes are preserved. Imported readings
+mix with local samples in charts and future reports. There is no per-import undo. Clearing
 history or shortening retention leaves exported files and synced copies
 in place. Delete those separately.
 
@@ -224,7 +246,12 @@ in place. Battery time estimates and power source are live readings only.
   records timestamps and available token counts only. It excludes model IDs,
   prompts and answers. Only complete input and output pairs add to totals.
   Home can display these counts in AI sessions for the selected period.
-  The switch starts off on each launch. Turning it off clears observations.
+  **Show local model activity** in Pill settings saves a visibility preference
+  in `quota-display.json`. It can expose this run’s token totals and reply
+  coverage on screen, including while the dashboard is closed. Showing the
+  indicator never starts counting or contacts a server. Hiding it leaves
+  counting unchanged. Local counts stay out of quota history.
+  Counting starts off on each launch. Turning it off clears observations.
   Quitting also clears them. These actions do not change the server’s logs.
 - **Copy for another AI** places the message on the system clipboard.
   Clipboard managers and synced devices may retain it. The app does not

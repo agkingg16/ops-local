@@ -22,6 +22,12 @@ final class History: @unchecked Sendable {
   private let directory: URL
   private let clock: () -> Int
   private let lock = NSLock()
+  // A preview can wait on screen, then queue behind a clear. Capture its
+  // generation without blocking the UI on a chart query or database write.
+  private let generationLock = NSLock()
+  private var generation = UUID()
+  var importGeneration: UUID { generationLock.withLock { generation } }
+
   private var lastMinute: Int?
   private var lastCount = 0
   private var saveFailed = false
@@ -37,12 +43,13 @@ final class History: @unchecked Sendable {
   }
 
   enum Failure: LocalizedError {
-    case invalidRange, invalidRetention, invalidImport, importPaused, storage, unavailable
+    case invalidRange, invalidRetention, invalidImport, importCleared, importPaused, storage, unavailable
     var errorDescription: String? {
       switch self {
       case .invalidRange: return "Choose a range between one hour and 30 days."
       case .invalidRetention: return "Choose unlimited history or 30, 90 or 365 days."
       case .invalidImport: return "Invalid hardware archive. No samples were imported."
+      case .importCleared: return "History was cleared. Preview the file again before importing."
       case .importPaused: return "Check the clock and retention setting before importing."
       case .storage: return "Couldn’t access the private history database."
       case .unavailable: return "History could not be saved. Live readings are still available."
@@ -172,23 +179,25 @@ final class History: @unchecked Sendable {
       throw Failure.invalidImport
     }
     for (key, value) in row.values {
-      guard metricSlots[key] != nil, value.isFinite, value >= 0 else { throw Failure.invalidImport }
-      let valid: Bool
-      switch key {
-      case "cpu", "user", "system", "gpu", "battery", "battery_health_pct",
-           "ram_pct", "disk_used", "ssd_life_remaining_pct":
-        valid = value <= 100
-      case "cpu_temp_c", "gpu_temp_c", "battery_temp_c", "ssd_temp_c":
-        valid = value <= 125
-      case "fan1_rpm", "fan2_rpm": valid = value <= 15_000
-      case "fan_count": valid = value <= 8 && value.rounded() == value
-      case "battery_cycle_count": valid = value <= Double(Int32.max) && value.rounded() == value
-      case "cores": valid = value >= 1 && value <= Double(Int32.max) && value.rounded() == value
-      case "uptime": valid = value <= Double(row.at) && value.rounded() == value
-      case "ssd_media_errors": valid = value <= Double(Int64.max) && value.rounded() == value
-      default: valid = value < 9_007_199_254_740_992
-      }
-      guard valid else { throw Failure.invalidImport }
+      guard validReading(value, key: key, at: row.at) else { throw Failure.invalidImport }
+    }
+  }
+
+  static func validReading(_ value: Double, key: String, at: Int) -> Bool {
+    guard metricSlots[key] != nil, value.isFinite, value >= 0 else { return false }
+    switch key {
+    case "cpu", "user", "system", "gpu", "battery", "battery_health_pct",
+         "ram_pct", "disk_used", "ssd_life_remaining_pct":
+      return value <= 100
+    case "cpu_temp_c", "gpu_temp_c", "battery_temp_c", "ssd_temp_c":
+      return value <= 125
+    case "fan1_rpm", "fan2_rpm": return value <= 15_000
+    case "fan_count": return value <= 8 && value.rounded() == value
+    case "battery_cycle_count": return value <= Double(Int32.max) && value.rounded() == value
+    case "cores": return value >= 1 && value <= Double(Int32.max) && value.rounded() == value
+    case "uptime": return value <= Double(at) && value.rounded() == value
+    case "ssd_media_errors": return value <= Double(Int64.max) && value.rounded() == value
+    default: return value < 9_007_199_254_740_992
     }
   }
 
@@ -251,10 +260,12 @@ final class History: @unchecked Sendable {
 
   /// Verify the entire stream in staging. Recheck retention and collisions inside
   /// the final transaction so live samples received during preview always win.
-  func importSamples(_ stream: (_ add: (ImportRow) throws -> Void) throws -> Void) throws
+  func importSamples(generation expected: UUID? = nil, _ stream: (_ add: (ImportRow) throws -> Void) throws -> Void) throws
     -> (inserted: Int, existing: Int, expired: Int) {
     lock.lock()
     defer { lock.unlock() }
+    let snapshot = importGeneration
+    guard expected == nil || expected == snapshot else { throw Failure.importCleared }
     return try database { db in
       try execute(Self.stageSQL, db)
       let start = clock()
@@ -288,6 +299,9 @@ final class History: @unchecked Sendable {
       }
       try Task.checkCancellation()
       let now = clock()
+      // The history lock is held again and stays held through COMMIT.
+      // A clear during staging takes precedence over this older import.
+      guard snapshot == importGeneration else { throw Failure.importCleared }
       guard total > 0, !failed, latest <= now else { throw Failure.invalidImport }
       try execute("BEGIN IMMEDIATE", db)
       var cutoff = 0, expired = 0
@@ -331,7 +345,7 @@ final class History: @unchecked Sendable {
     let values = Self.metrics.map { key -> Double? in
       guard let number = sample[key] as? NSNumber,
         CFGetTypeID(number) != CFBooleanGetTypeID(),
-        number.doubleValue.isFinite
+        Self.validReading(number.doubleValue, key: key, at: at)
       else { return nil }
       return number.doubleValue
     }
@@ -448,7 +462,7 @@ final class History: @unchecked Sendable {
       latest = row
       let bucket = at / (60 * minutes)
       for (key, raw) in row where key != "at" {
-        guard let value = (raw as? NSNumber)?.doubleValue, value.isFinite else { continue }
+        guard let value = (raw as? NSNumber)?.doubleValue, History.validReading(value, key: key, at: at) else { continue }
         series[key, default: Series()].append(value, at: at, bucket: bucket)
       }
     }
@@ -620,6 +634,7 @@ final class History: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     try database { db in try execute("DELETE FROM samples", db) }
+    generationLock.withLock { generation = UUID() }
     lastMinute = nil
     lastCount = 0
     saveFailed = false

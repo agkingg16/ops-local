@@ -11,11 +11,14 @@ private struct LayoutFile: Codable, Equatable {
   let showAI, sent: Bool
   let homeOrder, hiddenHome: [String]
   let homeList: Bool
+  let pill: PortablePill?
+  typealias Preview = (layout: DashboardLayout, pill: PortablePill?)
   private static let limit = 4096
   enum Invalid: Error { case layout }
 
-  init(_ layout: DashboardLayout) {
-    version = 1
+  init(_ layout: DashboardLayout, pill: PortablePill? = nil) {
+    version = pill == nil ? 1 : 2
+    self.pill = pill
     order = layout.order
     hidden = layout.hidden.sorted()
     columns = layout.columns
@@ -34,13 +37,24 @@ private struct LayoutFile: Codable, Equatable {
     return bytes
   }
 
-  static func decode(_ bytes: Data) throws -> DashboardLayout {
+  static func decode(_ bytes: Data) throws -> Preview {
     guard bytes.count <= limit,
-      let object = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
-      object.count == 9 else { throw Invalid.layout }
-    // Every field is mandatory, so any extra or missing key fails validation.
+      let object = try JSONSerialization.jsonObject(with: bytes) as? [String: Any]
+      else { throw Invalid.layout }
     let value = try JSONDecoder().decode(Self.self, from: bytes)
-    guard value.version == 1, Set(value.hidden).count == value.hidden.count,
+    // Only a v2 file may contain pill appearance. A missing or null object
+    // cannot silently downgrade an imported file to dashboard-only.
+    switch value.version {
+    case 1:
+      guard object.count == 9, object["pill"] == nil else { throw Invalid.layout }
+    case 2:
+      guard object.count == 10, value.pill?.valid == true,
+        let pill = object["pill"] as? [String: Any],
+        Set(pill.keys) == ["mode", "theme", "opacity", "remaining", "colors"]
+        else { throw Invalid.layout }
+    default: throw Invalid.layout
+    }
+    guard Set(value.hidden).count == value.hidden.count,
       Set(value.hiddenHome).count == value.hiddenHome.count else { throw Invalid.layout }
     var layout = DashboardLayout()
     layout.order = value.order
@@ -52,10 +66,10 @@ private struct LayoutFile: Codable, Equatable {
     layout.hiddenHome = Set(value.hiddenHome)
     layout.homeList = value.homeList
     guard layout.valid else { throw Invalid.layout }
-    return layout
+    return (layout, value.pill)
   }
 
-  static func read(_ url: URL) throws -> DashboardLayout {
+  static func read(_ url: URL) throws -> Preview {
     guard url.isFileURL else { throw Invalid.layout }
     let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
     guard fd >= 0 else { throw Invalid.layout }
@@ -76,7 +90,7 @@ private struct LayoutFile: Codable, Equatable {
     if window == nil {
       let panel = NSWindow(contentViewController: NSHostingController(rootView:
         LayoutBrowser(settings: DashboardPreferences.shared)))
-      panel.title = "Dashboard layouts"
+      panel.title = profileName.map { "Dashboard layouts · \($0)" } ?? "Dashboard layouts · Default profile"
       panel.isReleasedWhenClosed = false
       panel.isRestorable = false
       panel.center()
@@ -123,10 +137,14 @@ private struct LayoutFile: Codable, Equatable {
   @ObservedObject var settings: DashboardPreferences
   @State private var preview: DashboardLayout?
   @State private var title = ""
+  @State private var exportPill = false
+  @State private var pillPreview: PortablePill?
+  @State private var pillUndo: (before: PortablePill, applied: PortablePill)?
   @State private var undo: LayoutTransfer.Undo?
   @State private var status = ""
 
-  private func select(_ layout: DashboardLayout, _ name: String) {
+  private func select(_ layout: DashboardLayout, _ name: String, pill: PortablePill? = nil) {
+    pillPreview = pill
     preview = layout
     title = name
     status = ""
@@ -138,9 +156,13 @@ private struct LayoutFile: Codable, Equatable {
     panel.resolvesAliases = false
     panel.prompt = "Preview"
     guard panel.runModal() == .OK, let url = panel.url else { return }
-    do { select(try LayoutFile.read(url), "Imported layout") }
+    do {
+      let item = try LayoutFile.read(url)
+      select(item.layout, "Imported layout", pill: item.pill)
+    }
     catch {
       preview = nil
+      pillPreview = nil
       status = "Couldn’t read this layout. Choose an Ops Local layout JSON file up to 4 KB."
     }
   }
@@ -151,9 +173,60 @@ private struct LayoutFile: Codable, Equatable {
     panel.nameFieldStringValue = "Dashboard Layout.json"
     guard panel.runModal() == .OK, let url = panel.url else { return }
     do {
-      try LayoutFile(settings.layout).data().write(to: url, options: .atomic)
+      let pill = exportPill ? QuotaDashboard.portablePill : nil
+      guard !exportPill || pill != nil else {
+        status = "Pill appearance unavailable. Uncheck the option to export only the dashboard."
+        return
+      }
+      try LayoutFile(settings.layout, pill: pill).data().write(to: url, options: .atomic)
       status = "Current layout exported."
     } catch { status = "Couldn’t export this layout. Try a different location." }
+  }
+
+  private func applyPill(_ next: PortablePill) {
+    guard let current = QuotaDashboard.portablePill else {
+      status = "Pill settings unavailable. Appearance unchanged."
+      return
+    }
+    if current == next { status = "This pill appearance is already active."; return }
+    guard QuotaDashboard.applyPortablePill(next, replacing: current) else {
+      status = "Couldn’t update pill settings. Check your saved preferences."
+      return
+    }
+    pillUndo = (current, next)
+    pillPreview = nil
+    status = "Pill appearance applied. Dashboard settings unchanged."
+  }
+
+  private func undoPill() {
+    guard let saved = pillUndo,
+      QuotaDashboard.applyPortablePill(saved.before, replacing: saved.applied) else {
+      status = "Couldn’t restore the pill. Its settings may have changed."
+      return
+    }
+    pillUndo = nil
+    status = "Previous pill appearance restored."
+  }
+
+  @ViewBuilder private var pillControls: some View {
+    if let pill = pillPreview {
+      let colors = pill.colors.keys.sorted().compactMap { key in
+        pill.colors[key].map { key.capitalized + " " + $0 }
+      }
+      VStack(alignment: .leading, spacing: 5) {
+        Text("Pill preview · \(pill.mode) · \(pill.theme) · \(pill.opacity)% opacity").bold()
+        Text((pill.remaining ? "Remaining" : "Used") + " · " +
+          (colors.isEmpty ? "Default colors" : colors.joined(separator: ", ")))
+        Text("Apply separately. Visibility and position stay unchanged.").foregroundStyle(.secondary)
+      }
+    }
+    if pillPreview != nil || pillUndo != nil {
+      HStack {
+        if pillUndo != nil { Button("Undo pill appearance", action: undoPill) }
+        Spacer()
+        if let pill = pillPreview { Button("Apply pill appearance") { applyPill(pill) } }
+      }
+    }
   }
 
   var body: some View {
@@ -162,7 +235,7 @@ private struct LayoutFile: Codable, Equatable {
     let home = layout.sections.filter { !(layout.hiddenHome ?? []).contains($0) }
     VStack(alignment: .leading, spacing: 14) {
       Text("Dashboard layouts").font(.title2.bold())
-      Text("Share Home and Mac display choices only. Collection, permissions, accounts and activity stay separate.")
+      Text("Share Home and Mac display choices. Collection, permissions, accounts and activity stay separate.")
         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       HStack {
         Menu("Preview preset") {
@@ -174,6 +247,7 @@ private struct LayoutFile: Codable, Equatable {
         Spacer()
         Button("Export current…", action: save)
       }
+      Toggle("Include pill appearance in export", isOn: $exportPill)
       GroupBox {
         VStack(alignment: .leading, spacing: 10) {
           Text(preview == nil ? "Current layout" : "Preview · " + title).font(.headline)
@@ -185,8 +259,9 @@ private struct LayoutFile: Codable, Equatable {
             .foregroundStyle(.secondary)
         }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
       }
+      pillControls
       if !status.isEmpty { Text(status).fixedSize(horizontal: false, vertical: true) }
-      else if preview != nil && unchanged { Text("This layout is already active.") }
+      else if preview != nil && unchanged { Text("This dashboard layout is already active.") }
       HStack {
         Button("Undo layout") {
           if undo?.restore(settings) == true {
@@ -196,7 +271,11 @@ private struct LayoutFile: Codable, Equatable {
           } else { status = settings.issue ?? "The layout changed since it was applied." }
         }.disabled(undo?.applied != settings.layout)
         Spacer()
-        Button("Clear preview") { preview = nil; status = "" }.disabled(preview == nil)
+        Button("Clear preview") {
+          preview = nil
+          pillPreview = nil
+          status = ""
+        }.disabled(preview == nil && pillPreview == nil)
         Button("Apply layout") {
           guard let preview else { return }
           if let saved = LayoutTransfer.apply(preview, to: settings) {
@@ -223,11 +302,20 @@ extension LayoutTransfer {
     defer { try? FileManager.default.removeItem(at: folder) }
     let settings = DashboardPreferences(folder: folder)
     let url = folder.appendingPathComponent("layout.json")
+    // Independent fixture from the dashboard-only format, before pill sharing.
+    let previous = Data("""
+      {"version":1,"order":[0,1,2,3,4,5,6,7],"hidden":[1],"columns":3,
+       "showAI":false,"sent":true,"homeOrder":["AI sessions","Limits now","Git activity",
+       "This Mac","App activity","Workflow results"],"hiddenHome":["Limits now"],"homeList":true}
+      """.utf8)
+    let dashboardOnly = try LayoutFile.decode(previous)
+    precondition(dashboardOnly.pill == nil && dashboardOnly.layout.columns == 3 &&
+      dashboardOnly.layout.hidden == [1] && dashboardOnly.layout.hiddenHome == ["Limits now"])
     for (_, preset) in presets {
       let bytes = try LayoutFile(preset).data()
       try bytes.write(to: url)
       let loaded = try LayoutFile.read(url)
-      precondition(LayoutFile(loaded) == LayoutFile(preset))
+      precondition(loaded.pill == nil && LayoutFile(loaded.layout) == LayoutFile(preset))
     }
     let before = settings.layout
     var custom = presets[0].1
@@ -238,6 +326,33 @@ extension LayoutTransfer {
     var object = try JSONSerialization.jsonObject(with: bytes) as! [String: Any]
     precondition(Set(object.keys) == ["version", "order", "hidden", "columns", "showAI",
       "sent", "homeOrder", "hiddenHome", "homeList"])
+    let style: [String: Any] = ["mode": "Icons", "theme": "Dark", "opacity": 77,
+      "colors": ["codex": "Teal", "claude": "Orange"], "remaining": true]
+    let pill = try JSONDecoder().decode(PortablePill.self, from: JSONSerialization.data(withJSONObject: style))
+    let portable = try LayoutFile(custom, pill: pill).data()
+    let v2 = try JSONSerialization.jsonObject(with: portable) as! [String: Any]
+    let appearance = v2["pill"] as! [String: Any]
+    precondition(v2["version"] as? Int == 2 && Set(v2.keys) == Set(object.keys).union(["pill"]))
+    precondition(Set(appearance.keys) == Set(style.keys))
+    try portable.write(to: url)
+    let loaded = try LayoutFile.read(url)
+    precondition(loaded.pill == pill && LayoutFile(loaded.layout) == LayoutFile(custom))
+    for (key, value) in [("origin", [1, 2] as Any), ("history", true), ("pill", true),
+      ("mode", "Unknown"), ("theme", "custom"), ("opacity", 59), ("remaining", "yes"),
+      ("order", ["codex"]), ("colors", ["private": "Blue"]), ("colors", ["codex": "/path"])] {
+      var altered = style
+      altered[key] = value
+      var bad = v2
+      bad["pill"] = altered
+      let bytes = try JSONSerialization.data(withJSONObject: bad)
+      precondition((try? LayoutFile.decode(bytes)) == nil)
+    }
+    var mismatched = v2
+    mismatched["version"] = 1
+    let downgrade = try JSONSerialization.data(withJSONObject: mismatched)
+    precondition((try? LayoutFile.decode(downgrade)) == nil)
+    let legacy = try LayoutFile.decode(bytes)
+    precondition(legacy.pill == nil && LayoutFile(legacy.layout) == LayoutFile(custom))
     for (key, value) in [("version", 2 as Any), ("columns", 1), ("collector", true),
       ("hidden", [0, 0]), ("hidden", custom.order), ("hiddenHome", custom.sections),
       ("homeOrder", ["unknown"]), ("order", [1, 1]), ("showAI", "true")] {
@@ -255,7 +370,7 @@ extension LayoutTransfer {
     let link = folder.appendingPathComponent("link.json")
     try FileManager.default.createSymbolicLink(at: link, withDestinationURL: url)
     precondition((try? LayoutFile.read(link)) == nil)
-    let candidate = try LayoutFile.read(url)
+    let candidate = try LayoutFile.read(url).layout
     precondition(settings.layout == before)
     let saved = apply(candidate, to: settings)
     precondition(DashboardPreferences(folder: folder).layout == candidate)
@@ -277,7 +392,7 @@ extension LayoutTransfer {
     precondition(diskUndo?.restore(settings) == false && !FileManager.default.fileExists(atPath: file.path))
     let missing = DashboardPreferences(folder: folder.appendingPathComponent("absent"))
     precondition(apply(candidate, to: missing) == nil && missing.layout == before)
-    print("Layout transfer, validation, presets, persistence and guarded undo passed")
+    print("Dashboard v1, optional pill appearance v2, validation, presets, persistence and guarded undo passed")
   }
 }
 #endif

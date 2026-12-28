@@ -1,6 +1,55 @@
 import SwiftUI
 import AppKit
 
+// A fixed vocabulary keeps local questions deterministic. A drill-down still
+// requires Return or a click. No question is passed to an AI tool.
+private enum HomeQuestion: String, CaseIterable {
+  case sessions = "AI sessions", limits = "Limits now", git = "Git activity"
+  case cpu = "This Mac", apps = "App activity", workflows = "Workflow results"
+
+  var prompt: String {
+    switch self {
+    case .sessions: return "How many tokens did I use?"
+    case .limits: return "How much quota is left?"
+    case .git: return "How many commits were recorded?"
+    case .cpu: return "What was my average CPU usage?"
+    case .apps: return "How much time did I spend in apps?"
+    case .workflows: return "How many workflows failed?"
+    }
+  }
+
+  static func resolve(_ words: [Substring]) -> Self? {
+    guard !(words.contains("week") && words.contains("today")) else { return nil }
+    let terms = words.filter {
+      !["how", "much", "many", "what", "did", "do", "my", "i", "is", "the", "was", "were",
+        "have", "this", "week", "today", "in", "on", "of", "s", "show", "me"].contains($0)
+    }.joined(separator: " ")
+    switch terms {
+    case "tokens", "tokens use", "tokens used", "token usage", "ai tokens", "ai sessions",
+         "sessions", "sessions run", "tokens consume": return .sessions
+    case "quota", "quota left", "quota remaining", "remaining quota", "quota still left", "limits", "limits now",
+         "ai limits", "ai quota left", "allowance left", "quota left now", "left quota", "usage limits", "allowance remaining": return .limits
+    case "commit", "commits", "git commits", "commits make", "commits made", "commits create", "commits recorded",
+         "commit count", "times commit": return .git
+    case "cpu", "cpu usage", "cpu use", "average cpu", "average cpu usage", "mean cpu",
+         "cpu average", "average cpu load", "cpu mac use", "cpu load", "average cpu utilization": return .cpu
+    case "app time", "time apps", "time spend apps", "time spent apps", "app usage", "screen time",
+         "long spend apps", "long use apps", "time use apps", "active app time": return .apps
+    case "workflows", "workflow results", "workflows failed", "workflows passed", "workflows fail",
+         "workflows pass", "workflow failures", "workflow runs", "jobs failed", "jobs passed": return .workflows
+    default: return nil
+    }
+  }
+
+  static func commits(_ counts: GitActivityCounts?, period: String) -> String? {
+    guard let counts, counts.repositories > counts.unavailable else { return nil }
+    let number = counts.total == 1 ? "1 commit" : "\(counts.total.formatted()) commits"
+    let scope = counts.complete ? "selected" : "available"
+    let source = counts.repositories - counts.unavailable == 1 ? "repository" : "repositories"
+    return "The \(scope) \(source) recorded \(number) \(period) across all authors." + (counts.complete ? "" : " Partial coverage.")
+  }
+}
+
 @MainActor struct HomeHub: View {
   let hardware: () -> Void
   @ObservedObject private var prefs = DashboardPreferences.shared
@@ -16,6 +65,13 @@ import AppKit
   @State private var activityEnd = Date()
   @State private var machine = "Reading local history…"
   @State private var meanCPU: Double?
+  @State private var cpuCount = 0
+
+  private static func evidence(_ count: Int, _ start: Date, _ end: Date) -> String {
+    let available = max(1, Int(end.timeIntervalSince1970 / 60) - Int(start.timeIntervalSince1970 / 60) + 1)
+    let noun = available == 1 ? "minute" : "minutes"
+    return "CPU measured in \(count.formatted()) of \(available.formatted()) elapsed \(noun)"
+  }
   @State private var revision = UUID()
   private var names: [String] { prefs.layout.sections }
   private var hidden: Set<String> { prefs.layout.hiddenHome ?? [] }
@@ -62,6 +118,7 @@ import AppKit
     readLimits()
     git = nil
     meanCPU = nil
+    cpuCount = 0
     machine = "Reading local history…"
     revision = UUID()
   }
@@ -85,8 +142,8 @@ import AppKit
     guard let result else { machine = "History unavailable · see Diagnostics"; return }
     meanCPU = result.mean
     if result.mean != nil {
-      if result.samples == 1 { machine = "1 CPU reading"; return }
-      machine = "\(result.measured.formatted()) of \(result.samples.formatted()) samples with CPU data"
+      cpuCount = result.measured
+      machine = Self.evidence(result.measured, start, end)
     } else if retry {
       machine = "Waiting for a CPU sample…"
       try? await Task.sleep(for: .seconds(4))
@@ -169,7 +226,24 @@ import AppKit
     return "Search local summaries, e.g. " + example
   }
 
-  private var tiles: [Tile] {
+  private var questions: some View {
+    Menu {
+      ForEach(visible, id: \.self) { name in
+        if let question = HomeQuestion(rawValue: name) {
+          Button(question.prompt) {
+            query = question.prompt
+            focused = true
+          }
+        }
+      }
+    } label: {
+      Label("Local questions", systemImage: "questionmark.bubble")
+    }
+    .fixedSize().controlSize(.small)
+    .help("Answers use visible summaries on this Mac. No request is sent to an AI provider.")
+  }
+
+  private func tiles(answering question: HomeQuestion?) -> [Tile] {
     var sessions = sessionLines
     if !hidden.contains("AI sessions"), let counts = local.totals(from: from, to: Date()) {
       sessions.append("Local model this run · " + counts)
@@ -200,7 +274,7 @@ import AppKit
            keywords: "commits repositories code projects", value: Self.commitValue(git),
            detail: commits, open: { GitActivity.show() }),
       Tile(id: "This Mac", icon: "desktopcomputer", keywords: "hardware performance CPU average",
-           value: meanCPU.map { String(format: "%.1f%% mean CPU", $0) }, detail: machine, open: hardware),
+           value: meanCPU.map { String(format: cpuCount == 1 ? "%.1f%% CPU" : "%.1f%% mean CPU", $0) }, detail: machine, open: hardware),
       Tile(id: "App activity", icon: "macwindow.on.rectangle", keywords: "applications apps usage foreground active time allocation spend",
            value: time.map { Self.duration($0.seconds) + " estimated" },
            detail: apps ?? Self.sourceMessage(appStatus,
@@ -212,7 +286,36 @@ import AppKit
              setup: "Choose a results folder", empty: "No confirmed runs in this period"),
            open: { WorkflowResults.show() }),
     ]
-    return visible.compactMap { id in all.first { $0.id == id } }
+    let shown = visible.compactMap { id in all.first { $0.id == id } }
+    if let question {
+      guard var result = shown.first(where: { $0.id == question.rawValue }) else { return [] }
+      let period = week ? "this week" : "today"
+      switch question {
+      case .cpu:
+        if let meanCPU {
+          let value = String(format: "%.1f%%", meanCPU)
+          result.value = cpuCount == 1 ? "One CPU reading \(period): \(value)." :
+            "Recorded CPU samples averaged \(value) \(period)."
+        }
+      case .git:
+        result.value = HomeQuestion.commits(git, period: period)
+      case .apps:
+        if let time {
+          result.value = "Estimated time in selected apps \(period) was \(Self.duration(time.seconds))."
+        }
+      case .workflows:
+        if let runs, runs.dated > 0 {
+          let label = runs.dated == 1 ? "workflow run" : "workflow runs"
+          result.value = "Of \(runs.dated) recorded \(label) \(period), \(runs.passed) passed and \(runs.failed) failed."
+        }
+      case .sessions:
+        if !sessions.isEmpty { result.value = "Session activity by source \(period)" }
+      case .limits:
+        if !quotas.isEmpty { result.value = "Remaining allowance by provider and reset window" }
+      }
+      return [result]
+    }
+    return shown
       .filter { Self.matches([$0.id, $0.keywords, $0.value ?? "", $0.detail].joined(separator: " "), query) }
   }
 
@@ -241,7 +344,8 @@ import AppKit
   }
 
   var body: some View {
-    let matches = tiles
+    let question = HomeQuestion.resolve(Self.words(query))
+    let matches = tiles(answering: question)
     let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     VStack(alignment: .leading, spacing: 14) {
       HStack {
@@ -268,12 +372,15 @@ import AppKit
           .onExitCommand {
             if query.isEmpty { focused = false } else { query = "" }
           }
+        if !searching { questions }
         if !query.isEmpty {
           Button { query = ""; focused = true } label: { Image(systemName: "xmark.circle.fill") }
             .accessibilityLabel("Clear search").buttonStyle(.plain)
         }
         if searching {
-          Text(matches.count == 1 ? "1 match · Return to open" : "\(matches.count) matches")
+          Text(matches.count == 1
+            ? (question == nil ? "1 match · Return to open" : "Local · Return for details")
+            : "\(matches.count) matches")
             .font(.callout).foregroundStyle(.secondary).fixedSize()
         }
         Group {
@@ -376,6 +483,8 @@ import AppKit
     let gap = cal.date(from: DateComponents(year: 2026, month: 9, day: 6, hour: 12))!
     precondition(cal.component(.hour, from: start(gap, week: false, calendar: cal)) == 1)
     precondition(cal.component(.hour, from: start(gap, week: true, calendar: cal)) == 0)
+    let midnight = Date(timeIntervalSince1970: 86400)
+    precondition(evidence(1, midnight, midnight + 119) == "CPU measured in 1 of 2 elapsed minutes")
     var missing = UsageMetadataSummary(provider: "Test", events: 2, unidentifiedEvents: 1, updated: gap)
     precondition(usage(missing).contains("Session count unavailable"))
     missing.sessions = 1
@@ -398,7 +507,24 @@ import AppKit
     precondition(commitValue(.init(repositories: 1, unavailable: 0, perMinute: [:])) == "0 commits")
     precondition(commitValue(.init(repositories: 2, unavailable: 1, perMinute: [1: 1])) == "1 commit · Partial")
     precondition(sourceMessage("Paused", setup: "Set up", empty: "Empty") == "Paused")
-    print("Home calendar, local search, durations and partial summaries passed.")
+    for question in HomeQuestion.allCases {
+      precondition(HomeQuestion.resolve(words(question.prompt)) == question)
+      precondition(DashboardLayout.sections.contains(question.rawValue))
+    }
+    precondition(HomeQuestion.resolve(words("How many commits did I make this week?")) == .git)
+    precondition(HomeQuestion.resolve(words("What's my remaining quota?")) == .limits)
+    precondition(HomeQuestion.resolve(words("How long did I use apps today?")) == .apps)
+    precondition(HomeQuestion.resolve(words("What was my average CPU load today?")) == .cpu)
+    precondition(HomeQuestion.resolve(words("How many commits last week?")) == nil)
+    precondition(HomeQuestion.resolve(words("Average CPU usage yesterday")) == nil)
+    precondition(HomeQuestion.resolve(words("How many tokens have I used today?")) == .sessions)
+    precondition(HomeQuestion.resolve(words("How much quota do I have left?")) == .limits)
+    precondition(HomeQuestion.resolve(words("How many jobs failed this week?")) == .workflows)
+    precondition(HomeQuestion.resolve(words("How many commits did I push?")) == nil)
+    precondition(HomeQuestion.resolve(words("CPU and tokens")) == nil)
+    precondition(HomeQuestion.commits(.init(repositories: 1, unavailable: 1, perMinute: [:]), period: "today") == nil)
+    precondition(HomeQuestion.commits(.init(repositories: 2, unavailable: 1, perMinute: [:]), period: "today")?.contains("Partial") == true)
+    print("Home calendar, search, offline questions, durations and partial summaries passed.")
   }
   #endif
 }

@@ -191,7 +191,27 @@ private extension QuotaSource {
   }
 }
 
+// Appearance only. Never export visibility, collection, warning settings,
+// observed readings, placement or profile-specific window choices.
+struct PortablePill: Codable, Equatable {
+  let mode, theme: String
+  let opacity: Int
+  let remaining: Bool
+  let colors: [String: String]
+
+  var valid: Bool {
+    PillMode(rawValue: mode) != nil && PillTheme(rawValue: theme) != nil
+      && (60...100).contains(opacity)
+      && colors.allSatisfy { QuotaSource(rawValue: $0.key) != nil && PillInk(rawValue: $0.value) != nil }
+  }
+}
+
 private struct PillDesign: Codable, Equatable {
+  var portable: PortablePill {
+    PortablePill(mode: mode.rawValue, theme: theme.rawValue, opacity: opacity,
+                 remaining: remaining, colors: colors.mapValues(\.rawValue))
+  }
+  var showLocal = false
   var order: [QuotaSource] = [.codex, .claude, .gemini]
   var mode = PillMode.compact
   var theme = PillTheme.system
@@ -215,13 +235,14 @@ private struct PillDesign: Codable, Equatable {
   init() {}
 
   private enum CodingKeys: String, CodingKey {
-    case order, mode, theme, colors, windows, highest, remaining, floating, opacity, warning, origin
+    case order, mode, theme, colors, windows, highest, showLocal, remaining, floating, opacity, warning, origin
   }
 
   // Migrate missing appearance fields while still rejecting corrupt values.
   // A profile's history and pill opt-ins are decoded separately and never inferred.
   init(from decoder: Decoder) throws {
     let box = try decoder.container(keyedBy: CodingKeys.self)
+    if box.contains(.showLocal) { showLocal = try box.decode(Bool.self, forKey: .showLocal) }
     if box.contains(.order) { order = try box.decode([QuotaSource].self, forKey: .order) }
     if box.contains(.mode) { mode = try box.decode(PillMode.self, forKey: .mode) }
     if box.contains(.theme) { theme = try box.decode(PillTheme.self, forKey: .theme) }
@@ -236,7 +257,7 @@ private struct PillDesign: Codable, Equatable {
   }
 
   var valid: Bool {
-    !order.isEmpty && Set(order).count == order.count && (60...100).contains(opacity)
+    (showLocal || !order.isEmpty) && Set(order).count == order.count && (60...100).contains(opacity)
       && (1...100).contains(warning) && colors.keys.allSatisfy { QuotaSource(rawValue: $0) != nil }
       && windows.allSatisfy { key, limit in
         guard let source = QuotaSource(rawValue: key) else { return false }
@@ -245,8 +266,13 @@ private struct PillDesign: Codable, Equatable {
       && (origin.map { $0.x.isFinite && $0.y.isFinite && abs($0.x) < 100000 && abs($0.y) < 100000 } ?? true)
   }
   func ink(_ source: QuotaSource) -> PillInk { colors[source.rawValue] ?? source.defaultInk }
+  var localWidth: CGFloat {
+    switch mode { case .icons: return 32; case .compact: return 160; case .expanded: return 185 }
+  }
   var size: NSSize {
-    NSSize(width: 104 + CGFloat(order.count) * (mode.cellWidth + 4), height: mode.height)
+    let base: CGFloat = order.isEmpty ? 74 : 104
+    let local = showLocal ? localWidth + 4 : 0
+    return NSSize(width: base + local + CGFloat(order.count) * (mode.cellWidth + 4), height: mode.height)
   }
   func frame(visible: [CGRect]) -> CGRect {
     let fitting = visible.filter { $0.width >= size.width && $0.height >= size.height }
@@ -398,7 +424,8 @@ private struct QuotaSettings: Codable {
   var limit: Limit = .week
 }
 
-private func privateQuotaFile<T: Decodable>(_ type: T.Type, at url: URL, maxBytes: Int) throws -> T? {
+private func privateQuotaFile<T: Decodable>(_ type: T.Type, at url: URL, maxBytes: Int,
+                                            snapshot: (Data) -> Void = { _ in }) throws -> T? {
   let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
   guard fd >= 0 else {
     if errno == ENOENT { return nil }
@@ -411,7 +438,9 @@ private func privateQuotaFile<T: Decodable>(_ type: T.Type, at url: URL, maxByte
     (1...maxBytes).contains(Int(info.st_size)),
     let bytes = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: maxBytes),
     bytes.count == info.st_size else { throw CocoaError(.fileReadCorruptFile) }
-  return try JSONDecoder().decode(type, from: bytes)
+  let decoded = try JSONDecoder().decode(type, from: bytes)
+  snapshot(bytes)
+  return decoded
 }
 
 @MainActor
@@ -419,6 +448,8 @@ private final class QuotaModel: ObservableObject {
   private let file: URL
   private let config: URL
   private var readable = true
+  private var savedConfig: Data?
+  @Published private(set) var unsavedHide = false
   private var healthy = true
   @Published private(set) var history = QuotaHistory()
   @Published private(set) var settings = QuotaSettings()
@@ -440,7 +471,9 @@ private final class QuotaModel: ObservableObject {
     file = profile.appendingPathComponent("quota-history.json")
     config = profile.appendingPathComponent("quota-display.json")
     do {
-      settings = try privateQuotaFile(QuotaSettings.self, at: config, maxBytes: 4096) ?? QuotaSettings()
+      settings = try privateQuotaFile(QuotaSettings.self, at: config, maxBytes: 4096) {
+        savedConfig = $0
+      } ?? QuotaSettings()
       if settings.design?.valid == false {
         settings = QuotaSettings()
         throw CocoaError(.fileReadCorruptFile)
@@ -475,11 +508,45 @@ private final class QuotaModel: ObservableObject {
     }
   }
 
+  private func saveConfig(_ next: QuotaSettings) throws {
+    let data = try JSONEncoder().encode(next)
+    try data.write(to: config, options: .atomic)
+    savedConfig = data
+    unsavedHide = false
+  }
+
+  var portablePill: PortablePill? {
+    guard readable, !needsClear, !unsavedHide else { return nil }
+    var bytes: Data?
+    do {
+      _ = try privateQuotaFile(QuotaSettings.self, at: config, maxBytes: 4096) { bytes = $0 }
+    } catch { return nil }
+    return bytes == savedConfig ? style.portable : nil
+  }
+
+  func applyPortablePill(_ next: PortablePill, replacing expected: PortablePill) -> Bool {
+    guard next.valid, portablePill == expected, let mode = PillMode(rawValue: next.mode),
+      let theme = PillTheme(rawValue: next.theme) else { return false }
+    configure { design in
+      design.mode = mode
+      design.theme = theme
+      design.opacity = next.opacity
+      design.remaining = next.remaining
+      design.colors = next.colors.compactMapValues(PillInk.init(rawValue:))
+    }
+    return style.portable == next
+  }
+
   func change(_ modify: (inout QuotaSettings) -> Void) {
     guard readable else { return }
     var next = settings
     modify(&next)
     guard !next.history || !needsClear else { return }
+    // Hiding a floating display must succeed even on a read-only profile.
+    if settings.pill && !next.pill {
+      settings.pill = false
+      unsavedHide = true
+    }
     // Stop in memory first. A failed preferences write must not allow new
     // observations to be saved after the user explicitly stopped recording.
     if settings.history && !next.history {
@@ -488,13 +555,15 @@ private final class QuotaModel: ObservableObject {
       return
     }
     do {
-      try JSONEncoder().encode(next).write(to: config, options: .atomic)
+      try saveConfig(next)
       now = Date()
       let starting = !settings.history && next.history
       settings = next
       if healthy && !needsClear { errorMessage = "" }
       if starting { recordHistory(current.values.flatMap { $0 }) }
-    } catch { errorMessage = "Couldn’t update quota settings. Check the profile folder." }
+    } catch {
+      if !unsavedHide || next.pill { errorMessage = "Couldn’t update quota settings. Check the profile folder." }
+    }
   }
 
   @Published private(set) var needsClear = false
@@ -514,7 +583,7 @@ private final class QuotaModel: ObservableObject {
     // Drop timeline snapshots immediately, even if the disk operation fails.
     NotificationCenter.default.post(name: Notification.Name("opsLocalQuotaHistoryCleared"), object: nil)
     do {
-      try JSONEncoder().encode(settings).write(to: config, options: .atomic)
+      try saveConfig(settings)
     } catch {
       healthy = false
       needsClear = true
@@ -648,6 +717,19 @@ private struct QuotaChart: View {
   }
 }
 
+private struct PillHideWarning: View {
+  @ObservedObject var model: QuotaModel
+  var body: some View {
+    if model.unsavedHide {
+      HStack {
+        Text("The pill is hidden for now. Saving failed, so it may reappear next launch.")
+          .fixedSize(horizontal: false, vertical: true)
+        Button("Retry saving") { model.change { $0.pill = false } }
+      }.font(.callout)
+    }
+  }
+}
+
 private struct QuotaPanel: View {
   @ObservedObject var model: QuotaModel
   @State private var confirmDisable = false
@@ -728,6 +810,7 @@ private struct QuotaPanel: View {
           }.pickerStyle(.segmented).labelsHidden().frame(width: 237)
         }
       }
+      PillHideWarning(model: model)
       if !model.errorMessage.isEmpty {
         Text(model.errorMessage).foregroundStyle(.orange).font(.callout)
       }
@@ -880,7 +963,57 @@ private struct GaugeButton: View {
   }
 }
 
+// This is a presentation of the existing, explicitly enabled Ask AI counter.
+// Keep it outside QuotaSource so it cannot acquire quota windows or history.
+private struct LocalActivityButton: View {
+  @ObservedObject var usage: LocalModelUsage
+  let mode: PillMode
+  let preview: Bool
+
+  var body: some View {
+    let total = usage.totals(from: .distantPast, to: .distantFuture)
+    let summary = total ?? "Counting off"
+    let detail = "Local model · This run\n" + summary + "\nOpen Ask AI and choose Local model to control counting."
+    // Preserve the counter's own formatted numbers and incomplete-coverage
+    // label. Never infer missing tokens or interpret a text field as a count.
+    let parts = summary.components(separatedBy: " · ")
+    let counts = parts[0] == "Token totals unavailable" ? "Unavailable" : parts.prefix(2).joined(separator: " · ")
+      .replacingOccurrences(of: " input tokens", with: " in")
+      .replacingOccurrences(of: " output", with: " out")
+    let coverage = parts.dropFirst(parts[0] == "Token totals unavailable" ? 1 : 2).joined(separator: " · ")
+      .replacingOccurrences(of: " replies counted", with: " replies")
+      .replacingOccurrences(of: "Older counts omitted", with: "partial")
+    return Button {
+      if !preview { AIWindow.show() }
+    } label: {
+      HStack(spacing: 6) {
+        Divider().frame(height: mode.height - 16)
+        Image(systemName: total == nil ? "cpu" : "cpu.fill")
+          .font(.system(size: 15, weight: .medium))
+        if mode != .icons {
+          VStack(alignment: .leading, spacing: 0) {
+            let caption = mode == .compact && !coverage.isEmpty ? "Local · " + coverage : "Local tokens · This run"
+            Text(caption).font(.system(size: 10, weight: .medium)).minimumScaleFactor(0.85)
+            ViewThatFits(in: .horizontal) {
+              Text(counts).fixedSize()
+              Text("See token details")
+            }.font(.system(size: 12, weight: .semibold)).monospacedDigit()
+            if mode == .expanded && !coverage.isEmpty {
+              Text(coverage).font(.system(size: 11)).monospacedDigit()
+            }
+          }.lineLimit(1)
+        }
+      }.frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
+    }.buttonStyle(.plain)
+      .accessibilityLabel("Local model, this run")
+      .accessibilityValue(summary)
+      .accessibilityHint("Open Ask AI to manage local token counting")
+      .help(detail)
+  }
+}
+
 private struct QuotaPill: View {
+  var local = LocalModelUsage.shared
   @ObservedObject var model: QuotaModel
   var preview = false
   @Environment(\.accessibilityReduceTransparency) private var opaque
@@ -891,14 +1024,20 @@ private struct QuotaPill: View {
     return HStack(spacing: 4) {
       Image(systemName: "circle.grid.2x2.fill").accessibilityLabel("Move floating pill")
         .frame(width: 14, height: 28).overlay(QuotaHandle()).help("Drag to move")
-      VStack(spacing: 0) {
-        Text(model.sharedPillLimit?.abbreviation ?? "%").bold()
-          .help("Hover over a provider to see its limit and reset.")
-        Text(model.style.remaining ? "left" : "used")
-      }.font(.system(size: 10, weight: .medium)).frame(width: 26)
+      if !model.style.order.isEmpty {
+        VStack(spacing: 0) {
+          Text(model.sharedPillLimit?.abbreviation ?? "%").bold()
+            .help("Hover over a provider to see its limit and reset.")
+          Text(model.style.remaining ? "left" : "used")
+        }.font(.system(size: 10, weight: .medium)).frame(width: 26)
         .accessibilityHidden(true)
+      }
       ForEach(model.style.order) { source in
         GaugeButton(model: model, source: source, preview: preview)
+      }
+      if model.style.showLocal {
+        LocalActivityButton(usage: local, mode: model.style.mode, preview: preview)
+          .frame(width: model.style.localWidth, height: model.style.mode.height - 8)
       }
       Button(action: QuotaDashboard.showPillSettings) {
         Image(systemName: "slider.horizontal.3").frame(width: 18, height: 28)
@@ -906,6 +1045,7 @@ private struct QuotaPill: View {
       Button {
         model.change { $0.pill = false }
         QuotaDashboard.syncPill()
+        if model.unsavedHide { QuotaDashboard.showPillSettings() }
       } label: { Image(systemName: "xmark.circle.fill").frame(width: 16, height: 28) }
         .accessibilityLabel("Hide floating pill").help("Hide floating pill")
     }
@@ -945,7 +1085,7 @@ private struct PillOptions: View {
         } icon: {
           Image(systemName: source.symbol).foregroundStyle(style.ink(source).color)
         }
-      }.disabled(index != nil && style.order.count == 1)
+      }.disabled(index != nil && style.order.count == 1 && !style.showLocal)
         .help(source.caption).accessibilityLabel(source.caption)
       Spacer()
       Picker("Limit", selection: Binding(get: { style.selection(for: source) }, set: { choice in
@@ -987,6 +1127,7 @@ private struct PillOptions: View {
           QuotaDashboard.syncPill()
         })).toggleStyle(.switch)
       }
+      PillHideWarning(model: model)
       GeometryReader { proxy in
         QuotaPill(model: model, preview: true)
           .scaleEffect(min(1, proxy.size.width / style.size.width))
@@ -1020,6 +1161,18 @@ private struct PillOptions: View {
       ForEach(style.order + QuotaSource.allCases.filter { !style.order.contains($0) }) { source in
         selection(source)
       }
+      HStack {
+        Toggle("Show local model activity", isOn: binding(\.showLocal))
+          .disabled(style.order.isEmpty)
+        Spacer()
+        Button("Ask AI…") { AIWindow.show() }
+      }
+      if style.order.isEmpty {
+        Text("Select a provider above before turning off local activity, or turn off Show pill to hide everything.")
+          .font(.callout).fixedSize(horizontal: false, vertical: true)
+      }
+      Text("To count tokens for this run, choose Local model in Ask AI and enable counting. Hover for reported totals. Local counts stay out of quota history.")
+        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       Text("Checkboxes control pill visibility. Highest selects the active limit with the most usage by percentage in both the pill and AI usage. Duet reports weekly only. Set up readings in Connections or Background collection.")
         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       Divider()
@@ -1055,6 +1208,11 @@ private struct PillOptions: View {
 @MainActor
 enum QuotaDashboard {
   private static var model: QuotaModel?
+
+  static var portablePill: PortablePill? { model?.portablePill }
+  static func applyPortablePill(_ next: PortablePill, replacing expected: PortablePill) -> Bool {
+    model?.applyPortablePill(next, replacing: expected) ?? false
+  }
 
   static func retryPendingOptOut() -> Bool { model?.retryPendingOptOut() ?? false }
   private static var window: NSWindow?
@@ -1529,6 +1687,57 @@ enum QuotaDashboard {
         precondition(pixels.pixelsWide >= Int(expected.width))
       }
     }
+    let local = LocalModelUsage()
+    precondition(!migrated.style.showLocal && !demo.style.showLocal)
+    demo.configure { $0.showLocal = true; $0.order = [] }
+    precondition(!local.enabled && QuotaModel(trial).style.showLocal)
+    demo.configure { $0.showLocal = false }
+    precondition(demo.style.showLocal)
+    local.setEnabled(true)
+    local.record(LocalChat.Tokens(input: 4321, output: 87), session: local.session)
+    local.record(nil, session: local.session)
+    precondition(local.totals(from: .distantPast, to: .distantFuture)?.contains("1/2 replies counted") == true)
+    for mode in PillMode.allCases {
+      demo.configure { $0.mode = mode }
+      let view = NSHostingView(rootView: QuotaPill(local: local, model: demo))
+      precondition(view.fittingSize == demo.style.size)
+      for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+        view.appearance = NSAppearance(named: appearance)
+        view.frame = CGRect(origin: .zero, size: demo.style.size)
+        view.layoutSubtreeIfNeeded()
+        guard let output = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { fatalError() }
+        view.cacheDisplay(in: view.bounds, to: output)
+      }
+    }
+    local.setEnabled(false)
+    precondition(local.totals(from: .distantPast, to: .distantFuture) == nil)
+    precondition(!fs.fileExists(atPath: trial.appendingPathComponent("quota-history.json").path))
+    let data = try Data(contentsOf: pref)
+    precondition(!String(decoding: data, as: UTF8.self).contains("4321"))
+    demo.configure { $0.order = [.codex]; $0.showLocal = false }
+    precondition(!demo.style.showLocal && demo.style.order == [.codex])
+    demo.configure { $0.showLocal = true; $0.order = [] }
+    precondition(demo.settings.pill)
+    try fs.removeItem(at: pref)
+    try fs.createDirectory(at: pref, withIntermediateDirectories: false)
+    demo.change { $0.pill = false }
+    precondition(!demo.settings.pill && demo.unsavedHide && demo.portablePill == nil)
+    try fs.removeItem(at: pref)
+    demo.change { $0.pill = false }
+    precondition(!demo.unsavedHide && !QuotaModel(trial).settings.pill)
+    let original = demo.portablePill!
+    let imported = PortablePill(mode: "Compact", theme: "Light", opacity: 65, remaining: true, colors: ["codex":"Pink"])
+    precondition(demo.applyPortablePill(imported, replacing: original))
+    precondition(demo.portablePill == imported && demo.style.showLocal && demo.style.order.isEmpty)
+    precondition(!demo.applyPortablePill(original, replacing: original))
+    precondition(demo.applyPortablePill(original, replacing: imported))
+    precondition(!PortablePill(mode: "Compact", theme: "Light", opacity: 65, remaining: false, colors: ["other":"Pink"]).valid)
+    let fresh = try Data(contentsOf: pref)
+    try Data("{}".utf8).write(to: pref, options: .atomic)
+    precondition(!demo.applyPortablePill(imported, replacing: original))
+    try fresh.write(to: pref, options: .atomic)
+    precondition(demo.portablePill == original)
+    print("Local indicator visibility, isolated counting, layout, no quota persistence and portable appearance checks passed.")
     demo.invalidate(.claude)
     demo.invalidate(.duet, disconnected: true)
     demo.record(.codex, extra, at: now.addingTimeInterval(900))

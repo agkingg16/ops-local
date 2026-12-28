@@ -4,7 +4,7 @@ Watch CPU, memory, storage, graphics, network and battery from your Mac’s menu
 
 **[Download Ops Local for Mac](https://github.com/agkingg16/ops-local/releases/download/v0.8.0/Ops-Local-0.8.0-arm64.zip)** · Apple silicon · macOS 14 or newer · [MIT](LICENSE)
 
-**0.10.1 local preview** · The download above is 0.8.0. [Build this checkout](#build-on-your-mac)
+**0.10.2 local preview** · The download above is 0.8.0. [Build this checkout](#build-on-your-mac)
 to try Home, customizable quota gauges, opt-in background checks, app
 activity, workflow results and Timeline. This preview adds
 [Gemini CLI sessions](#read-gemini-cli-sessions),
@@ -51,7 +51,7 @@ to optional AI tools separately before connecting them in Ops Local.
 To keep a ZIP for the Mac where you built it, run `./scripts/package.sh` and
 open `dist`. The source tests are available separately as `./scripts/test.sh`.
 
-## What to try in the 0.10.1 local preview
+## What to try in the 0.10.2 local preview
 
 The following sections describe this checkout. Some controls will be missing
 if you installed the [0.8.0 download](#install-the-mac-app). Build the preview
@@ -73,11 +73,19 @@ Right-click **AI sessions** for **Session folders…** and **Gemini CLI…**.
 Hiding a widget leaves its source settings alone.
 
 **Today** starts at local midnight. **This week** starts on Monday at local
-midnight. **Limits now** always shows current readings. Press **⌘K** and type
-`tokens today`, `How many commits this week?` or `CPU`. The words `today` and
-`week` change the selected period. Clearing the query leaves the period in
-place. Other keywords filter visible summaries. Press Return when one match
-remains to open it. Searches stay on this Mac. **Ask AI** is a separate action.
+midnight. **Limits now** always shows current readings.
+
+Choose **Local questions** in the empty search field, or press **⌘K** and
+type `How many commits this week?`, `Average CPU today` or
+`How much quota is left?`. The menu follows your visible widgets and covers session
+tokens, time in selected apps and workflow results. Answers appear as you
+type. Git counts include all authors. Session and quota figures are shown
+by source so you can see gaps in coverage.
+
+The words `today` and `week` change the period. Other searches filter visible
+summaries by keyword. Press Return to open a single result or Escape to
+clear the query and keep the period. Questions stay on this Mac and use
+local summaries. **Ask AI** is a separate action.
 
 Refresh the overview with **⌘R**. It refreshes about once a minute while
 active. Home uses available readings and can recount selected Git folders.
@@ -103,6 +111,12 @@ Look at its last check and any warnings before interpreting the totals.
 These settings are independent. A slower cadence can leave gaps. Sleeping
 or quitting the Mac can also leave gaps. To start the default profile at
 login, choose **Open at Login** in the meter’s right-click menu.
+
+For automatic Codex and Antigravity checks, a tool update or an older
+approval can trigger **Approval required**. Review the installation under
+**Automatic checks… → Choose tools…**. Once you trust the selected tool,
+switch its checks off and back on to approve it and start a check.
+Changing the interval alone leaves the original approval in place.
 
 If you see a warning after turning a source off, the previous setting can
 return on relaunch. Check free space and write access to the profile, then
@@ -284,14 +298,18 @@ history…** removes hardware samples without changing your chosen policy.
 
 ### Transfer hardware history
 
-Right-click a meter in the source profile and choose **Transfer hardware
-history…**. Set **From** and **Through** for up to 365 days and click
+In the source profile, open the dashboard’s **…** menu or right-click
+a meter and choose **Transfer hardware history…**. Check the profile in
+the window title. Set **From** and **Through** for up to 365 days and click
 **Export…**. Save the unencrypted `.jsonl` file somewhere private.
 The hardware report CSV contains summary statistics and cannot be imported.
 
 Open **Transfer hardware history…** in the destination profile. Choose
-**Preview file…**, confirm the sample count and date range, then click
-**Import missing minutes**. Only use a trusted Ops Local file up to 768 MiB.
+**Preview file…** and check the filename, destination profile, sample count
+and date range. Click **Import missing minutes** only for a trusted Ops Local
+file up to 768 MiB. Preview it again if the file changes or you clear the
+destination history. If the import pauses, check the Mac’s clock and the
+destination profile’s retention setting.
 The preview counts all samples in the file. The final totals show how many
 were added, already present or outside the profile’s retention period.
 Existing minutes stay intact even if some readings are missing.
@@ -310,6 +328,13 @@ Commit counts appear for folders you explicitly choose. If you opt into
 AI quota history, the timeline marks recorded hourly peaks of weekly
 limits. A peak is a point-in-time quota reading. Events in the same
 interval do not establish authorship or explain what caused a spike.
+
+Expand **AI sessions** for the selected day or seven days. **Session
+activity…** manages Claude Code, Codex and Antigravity CLI. **Gemini CLI
+sessions…** manages Gemini separately. The summary uses enabled local scans
+from the last 30 days. Look for partial date coverage, missing token counts
+and stale scans. A session can have many events. **Hide empty intervals**
+doesn’t change these totals.
 
 Use **App activity…** and **Workflow results…** to connect optional sources.
 App estimates use the latest sampled totals grouped by the start of each
@@ -382,6 +407,7 @@ increase of 5 percentage points.
 
 Saved reports are snapshots. **Open in Timeline** uses currently available
 history and selected folders for the same period in the same time zone.
+The AI session summary comes from current scans and can change independently.
 Changing the selection or clearing history can change that view. **Clear
 reports** removes snapshots and resets report scheduling for this profile.
 
@@ -394,15 +420,26 @@ Dashboard choices are saved per profile and are independent of the menu bar.
 Use **Restore Mac layout** to reset the hardware view while keeping Home.
 The CSV report lets you select sent and received rates separately.
 
-To reuse a layout in another profile, right-click a meter and choose
-**Dashboard layouts…** or use **Layouts…** in Customize dashboard.
-Choose **Export current…** in the first profile.
-In the other profile, choose **Import…** and preview the JSON file (up to
-4 KB). You can also use **Preview preset** to try **Mac essentials**,
-**Development** or **Default**. Review both Home and This Mac, then choose
-**Apply layout**. **Undo layout** restores the previous layout until your
-next layout change or quit. Exports contain display choices only. They
-leave source selections, history, pill settings and menu meters behind.
+Open **Dashboard layouts…** from the dashboard’s **…** menu or a meter’s
+right-click menu. You can also choose **Layouts…** in Customize dashboard.
+Use **Preview preset** to try **Mac essentials**, **Development** or
+**Default**. To share display choices between profiles, follow these steps.
+
+1. Check the source profile in the window title. **Export current…** saves
+   a dashboard-only JSON file (version 1) by default. Select **Include pill
+   appearance in export** first for version 2. This adds the pill mode,
+   theme, background opacity, Used or Left choice and provider colors.
+   If appearance is unavailable, uncheck the option to export just the dashboard.
+2. In the destination profile, choose **Import…** and preview the file
+   (up to 4 KB). Review Home and This Mac before choosing **Apply layout**.
+   For version 2, **Apply pill appearance** is a separate choice. You can
+   apply either part alone. **Clear preview** discards pending choices.
+3. Use **Undo layout** or **Undo pill appearance** before quitting. A later
+   change to the corresponding settings can prevent undo.
+
+Both formats leave menu meters, activity, collection settings, pill position,
+visibility, provider order, limit windows and warnings in the destination
+profile unchanged.
 
 Open **Diagnostics** to check hardware availability and history writes.
 Under **Activity collection**, inspect app, workflow and session checks.
@@ -449,6 +486,14 @@ Click a gauge to open that provider. The × hides the pill.
 The pill can stay visible after closing the dashboard. Hiding it never
 disables checks or clears history.
 
+For local token counts, turn on **Show local model activity** in **Pill
+settings…**. You can then hide all provider gauges. Re-enable a gauge before
+hiding the local indicator. Click the indicator to open **Ask AI**, choose
+**Local model** and enable [counting for this run](#connect-a-local-model)
+before sending. Hover for input and output totals and reply coverage.
+**Counting off** means the indicator is visible but counting is disabled.
+These counts stay out of quota history.
+
 Quota history requires its own opt-in. The chart shows observed percentage
 peaks over 24 hours, seven days or 30 days, including the current partial
 hour. Gaps mean there was no observation. Peaks cannot establish token
@@ -471,7 +516,8 @@ metric. Gaps are excluded. Compare the reading counts with the available minute 
 especially if the Mac was asleep. The comparison never skips back to an older populated period.
 
 Choose **History options (…) → Hardware report** to see a snapshot of the
-current chart period. The selected menu meters are checked by default.
+current chart period. Check the source profile in the report title and
+save dialog. The selected menu meters are checked by default.
 Choose any metrics and click **Save CSV**. Each row shows the measurement
 unit, count, low, mean and peak. A missing reading exports as a blank cell.
 The time bounds in the file use UTC. Open the report again to refresh it.
@@ -572,7 +618,7 @@ without a Git checkout or a build. Obtain the verifier and the archive's
 SHA-256 sidecar through a trusted channel.
 
 ```sh
-python3 -B scripts/verify-preview.py Ops-Local-0.10.1-arm64-local.zip Ops-Local-0.10.1-arm64-local.zip.sha256
+python3 -B scripts/verify-preview.py Ops-Local-0.10.2-arm64-local.zip Ops-Local-0.10.2-arm64-local.zip.sha256
 ```
 
 It checks the archive entries and signatures before running the packaged

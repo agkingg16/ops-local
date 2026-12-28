@@ -34,7 +34,7 @@ enum ClaudeStatus {
     let limits: [String: Window]
 
     func usage(at now: Date) -> CodexUsage? {
-      guard observedAt > 0, observedAt <= now.timeIntervalSince1970 + 30 else { return nil }
+      guard observedAt > 0, (0..<900).contains(now.timeIntervalSince1970 - observedAt) else { return nil }
       let names: [(String, String, Int?)] = [
         ("five_hour", "5-hour limit", 300),
         ("seven_day", "Weekly limit", 10080),
@@ -67,7 +67,7 @@ enum ClaudeStatus {
       info.st_mode & 0o077 == 0, info.st_size > 0, info.st_size <= 4096
     else { return nil }
     let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-    guard let bytes = try? handle.read(upToCount: 4096),
+    guard let bytes = try? handle.read(upToCount: 4096), bytes.count == info.st_size,
       let snapshot = try? JSONDecoder().decode(Snapshot.self, from: bytes)
     else { return nil }
     return snapshot.usage(at: Date())
@@ -96,6 +96,22 @@ enum ClaudeStatus {
         return "\(label) \(Int($0.usedPercent.rounded()))%"
       }).joined(separator: " · ")
   }
+
+  #if OPS_TEST
+  static func testFreshness() {
+    let observed = 1_800_000_000.0
+    let snapshot = Snapshot(observedAt: observed, limits: [
+      "five_hour": Window(used_percentage: 0, resets_at: observed + 60),
+      "seven_day": Window(used_percentage: 53, resets_at: observed + 86400)
+    ])
+    let now = Date(timeIntervalSince1970: observed)
+    precondition(snapshot.usage(at: now.addingTimeInterval(-1)) == nil)
+    precondition(snapshot.usage(at: now)?.windows.count == 2)
+    precondition(snapshot.usage(at: now.addingTimeInterval(60))?.windows.count == 1)
+    precondition(snapshot.usage(at: now.addingTimeInterval(899)) != nil)
+    precondition(snapshot.usage(at: now.addingTimeInterval(900)) == nil)
+  }
+  #endif
 
   static func capture() {
     guard isatty(STDIN_FILENO) == 0 else {

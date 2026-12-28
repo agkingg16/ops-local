@@ -386,10 +386,14 @@ private struct MetadataResult: Sendable {
   var incomplete = false
   var partial: Bool { incomplete || files == 0 || events.isEmpty || skipped > 0 || malformed > 0 || conflicts > 0 }
 
+  func expires(minutes: Int) -> Date? {
+    updated?.addingTimeInterval(Double(minutes * 60 + 120))
+  }
+
   func scanStatus(at now: Date, minutes: Int, busy: Bool) -> String? {
     if busy { return "Scanning" }
     guard let updated else { return status ?? "Waiting for a scan" }
-    guard (0...Double(minutes * 60 + 120)).contains(now.timeIntervalSince(updated)) else { return "Scan stale" }
+    guard let end = expires(minutes: minutes), updated <= now, now < end else { return "Scan stale" }
     return status
   }
 
@@ -415,9 +419,10 @@ private actor TranscriptEngine {
   }
   private var cache: [CacheKey: FileUsage] = [:]
   private var root: String?
+  private var cacheTime: Date?
   private let tool: TranscriptTool
   init(_ tool: TranscriptTool) { self.tool = tool }
-  func forget() { cache = [:]; root = nil }
+  func forget() { cache = [:]; root = nil; cacheTime = nil }
 
   static func identity(_ folder: URL) -> FolderIdentity? {
     let path = folder.path
@@ -483,7 +488,12 @@ private actor TranscriptEngine {
     guard !Task.isCancelled else { forget(); return MetadataResult(skipped: 1) }
     let deadline = ContinuousClock.now + .seconds(10)
     var result = MetadataResult()
-    if root != folder.path { forget(); root = folder.path }
+    // A backward jump can bring events excluded by the old 30-day cutoff
+    // back into range even when every cached event is still valid.
+    if root != folder.path || (cacheTime.map { now < $0 } ?? false) {
+      forget()
+      root = folder.path
+    }
     let fs = FileManager.default
     let unavailable = MetadataResult(skipped: 1, status: "Folder unavailable or replaced. Choose it again.")
     guard Self.identity(folder) == expected else { forget(); return unavailable }
@@ -581,6 +591,7 @@ private actor TranscriptEngine {
       result.incomplete = true
     }
     cache = fresh
+    cacheTime = now
     if result.files > 0 { result.updated = now }
     return result
   }
@@ -752,7 +763,9 @@ private struct SessionTotals {
     timer = nil
     guard settings.enabled, !busy else { return }
     let period = Double(settings.minutes * 60)
-    guard let lastAttempt, (0..<period).contains(Date().timeIntervalSince(lastAttempt)) else {
+    let now = Date()
+    guard let lastAttempt, (0..<period).contains(now.timeIntervalSince(lastAttempt)),
+          result.updated.map({ $0 <= now }) ?? true else {
       refresh()
       return
     }
@@ -971,11 +984,26 @@ private struct SourcePanel: View {
           Text("Last read \(stamp.formatted(date:.abbreviated,time:.standard)) · \(result.files) files · \(result.duplicates) duplicates ignored")
             .font(.callout).foregroundStyle(.secondary)
         }
-        if !source.busy && result.partial {
-          Text(result.status ?? "Partial or unavailable · \(result.skipped) skipped · \(result.malformed) unreadable records · \(result.conflicts) uncertain counts. Check permissions and folder choice.")
-            .font(.callout).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)
+        // Re-evaluate at expiry even when a scheduled scan never arrives.
+        // Use wall time directly so a rollback cannot validate a future read.
+        let minutes = source.settings.minutes
+        let dates = [Date.distantPast, result.expires(minutes: minutes)].compactMap { $0 }
+        TimelineView(.explicit(dates)) { _ in
+          let now = Date()
+          VStack(alignment: .leading, spacing: 8) {
+            if let status = result.scanStatus(at: now, minutes: minutes, busy: source.busy) {
+              Text(status).foregroundStyle(source.busy ? Color.secondary : .orange)
+                .fixedSize(horizontal: false, vertical: true)
+              Spacer()
+            } else {
+              if result.partial {
+                Text("Partial · \(result.skipped) skipped · \(result.malformed) unreadable records · \(result.conflicts) uncertain counts. Check permissions and folder choice.")
+                  .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+              }
+              breakdown(SessionTotals(result, rates: source.settings.rates, hours: hours, now: now))
+            }
+          }
         }
-        breakdown(SessionTotals(result, rates: source.settings.rates, hours: hours))
       } else {
         Text("Collection off").font(.headline)
         Text("Choose a session folder and enable collection to see input and output tokens by model or project. No provider login is needed.")
@@ -997,12 +1025,24 @@ enum UsageMetadata {
   private static var sources: [SessionSource] = []
   private static var window: NSWindow?
   private static var wakeObserver: NSObjectProtocol?
+  private static var clockObserver: NSObjectProtocol?
 
   static func start() {
     guard sources.isEmpty else { return }
     sources = TranscriptTool.allCases.map { SessionSource($0, profile: liveState) }
     #if !OPS_TEST
     for source in sources { source.tick() }
+    clockObserver = NotificationCenter.default.addObserver(
+      forName: .NSSystemClockDidChange, object: nil, queue: .main
+    ) { _ in
+      Task { @MainActor in
+        for source in sources where source.settings.enabled {
+          source.objectWillChange.send()
+          source.tick()
+        }
+        NotificationCenter.default.post(name: Notification.Name("opsLocalSessionsChanged"), object: nil)
+      }
+    }
     wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
       forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
     ) { _ in
@@ -1096,6 +1136,17 @@ enum UsageMetadata {
     precondition(first.events.count == 2 && !first.partial)
     let stats = SessionTotals(first, rates: [:], hours: 24)
     precondition(stats.sessions.count == 1 && stats.all.input == 2048 && stats.all.priced == 0)
+    // Same file and stamp across scans. Only the old event crosses the
+    // retention boundary. A warm index must agree with a clean parse.
+    let clock = Date()
+    let old = ISO8601DateFormatter().string(from: clock.addingTimeInterval(-29 * 86400))
+    let twoAges = line + "\n" + pending.replacingOccurrences(of: at, with: old) + "\n"
+    try Data(twoAges.utf8).write(to: rotated)
+    let advanced = await engine.scan(folder: dir, expected: identity, now: clock.addingTimeInterval(2 * 86400))
+    let restored = await engine.scan(folder: dir, expected: identity, now: clock)
+    let clean = await TranscriptEngine(.claude).scan(folder: dir, expected: identity, now: clock)
+    precondition(advanced.events.count == 1 && restored.events.count == 2 && restored.events == clean.events)
+    try Data((line + "\n" + pending + "\n").utf8).write(to: rotated)
     let originalDate = try fs.attributesOfItem(atPath: rotated.path)[.modificationDate] as! Date
     let edited = line.replacingOccurrences(of: "1024", with: "3048")
     let replacement = Data((edited + "\n" + pending + "\n").utf8)
@@ -1223,7 +1274,10 @@ enum UsageMetadata {
     precondition(brief.unidentifiedEvents == 1 && brief.sessions.isEmpty)
     result.updated = now
     precondition(result.scanStatus(at: now, minutes: 5, busy: true) == "Scanning")
-    precondition(result.scanStatus(at: now.addingTimeInterval(421), minutes: 5, busy: false) == "Scan stale")
+    let expiry = result.expires(minutes: 5)!
+    precondition(result.scanStatus(at: now.addingTimeInterval(-1), minutes: 5, busy: false) == "Scan stale")
+    precondition(result.scanStatus(at: expiry.addingTimeInterval(-1), minutes: 5, busy: false) == nil)
+    precondition(result.scanStatus(at: expiry, minutes: 5, busy: false) == "Scan stale")
     precondition(brief.all.input == counts.all.input && brief.all.output == counts.all.output)
     precondition(brief.byProject.isEmpty && brief.byModel.isEmpty && brief.all.estimate == counts.all.estimate)
     precondition(counts.byProject["alpha"]?.input == 12 && counts.byModel["claude-test"]?.output == 8)

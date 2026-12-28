@@ -6,6 +6,22 @@ struct ApprovedTool: Codable, Equatable {
   let command: String
   let canonical: String
   let explicitSelection: Bool
+  // Legacy schedules lack this field. Require a fresh approval instead of
+  // assigning the old path to whatever executable now occupies it.
+  var identity: Identity?
+  struct Identity: Codable, Equatable {
+    let device: dev_t
+    let inode: ino_t
+  }
+
+  static func resolve(_ file: URL, explicitSelection: Bool) -> Self? {
+    let canonical = file.resolvingSymlinksInPath().path
+    var info = stat()
+    guard lstat(canonical, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+          FileManager.default.isExecutableFile(atPath: canonical) else { return nil }
+    return Self(command: file.path, canonical: canonical, explicitSelection: explicitSelection,
+                identity: Identity(device: info.st_dev, inode: info.st_ino))
+  }
 
   var file: URL { URL(fileURLWithPath: command) }
 }
@@ -46,6 +62,7 @@ private struct Schedule: Codable {
   }
 
   private var pending = [QuotaSource: QuotaReadPermit]()
+  private var automatic = Set<QuotaSource>()
   @Published private(set) var unsavedStop = false
   private var panel = PanelFreshness()
   @Published private var settings: [String: Schedule] = [:]
@@ -89,12 +106,12 @@ private struct Schedule: Codable {
     }
     guard let file = Connections.shared.executable(tool) else { return nil }
     // The original path matters too. An explicit script may use its sibling Node.
-    return ApprovedTool(command: file.path, canonical: file.resolvingSymlinksInPath().path,
-                        explicitSelection: Connections.shared.selection(tool) != nil)
+    return ApprovedTool.resolve(file, explicitSelection: Connections.shared.selection(tool) != nil)
   }
 
   private func approved(_ source: QuotaSource, current: ApprovedTool?) -> ApprovedTool? {
-    guard enabled(source), let expected = settings[source.id]?.tool, expected == current else { return nil }
+    guard enabled(source), let expected = settings[source.id]?.tool, expected.identity != nil,
+          expected == current else { return nil }
     return expected
   }
 
@@ -125,11 +142,14 @@ private struct Schedule: Codable {
     pending[source]?.cancel()
     due[source] = nil
     if !active {
+      expires[source] = nil
+      checked[source] = nil
       retryAfterPending.remove(source)
       states[source] = "Automatic checks off"
       Dashboard.clearQuota(source)
       QuotaDashboard.disconnected(source)
     }
+    if active { states[source] = "Waiting for check" }
     reschedule()
   }
 
@@ -210,7 +230,7 @@ private struct Schedule: Codable {
     if source == .codex || source == .gemini {
       guard let expected = approved(source, current: resolved(source)) else {
         expires[source] = nil
-        states[source] = "Tool changed or missing. Re-enable to approve the current path."
+        states[source] = "Approval required. Review the installation, then switch checks off and on."
         Dashboard.clearQuota(source)
         QuotaDashboard.failed(source)
         return
@@ -248,6 +268,7 @@ private struct Schedule: Codable {
     guard pending[source] == nil else { return nil }
     let token = QuotaReadPermit(canonical: canonical)
     pending[source] = token
+    if canonical != nil { automatic.insert(source) }
     expires[source] = nil
     states[source] = "Checking…"
     return token
@@ -257,6 +278,7 @@ private struct Schedule: Codable {
   func finish(_ source: QuotaSource, _ token: QuotaReadPermit, usage: CodexUsage?, error: String) -> Bool {
     guard pending[source] === token else { return false }
     pending[source] = nil
+    let needsApproval = automatic.remove(source) != nil
     defer {
       if retryAfterPending.remove(source) != nil && enabled(source) {
         due[source] = nil
@@ -264,17 +286,24 @@ private struct Schedule: Codable {
       }
     }
     guard !token.cancelled else { return false }
+    if needsApproval && approved(source, current: resolved(source)) == nil {
+      states[source] = "Approval required. Review the installation, then switch checks off and on."
+      Dashboard.clearQuota(source)
+      QuotaDashboard.failed(source)
+      return false
+    }
     let now = Date()
     checked[source] = now
-    guard let usage, usage.isCurrent(at: now), usage.windows.contains(where: {
+    let validWindows = usage?.windows.filter {
       (0...100).contains($0.usedPercent) && ($0.resetsAt ?? .distantFuture) > now
-    }) else {
+    } ?? []
+    guard let usage, usage.isCurrent(at: now), !validWindows.isEmpty else {
       states[source] = error.isEmpty ? "No current reading" : error
       Dashboard.clearQuota(source)
       QuotaDashboard.failed(source)
       return usage == nil
     }
-    let lastWindow = usage.windows.map { $0.resetsAt ?? .distantFuture }.max() ?? now
+    let lastWindow = validWindows.map { $0.resetsAt ?? .distantFuture }.max() ?? now
     expires[source] = min(usage.observedAt.addingTimeInterval(900), lastWindow)
     states[source] = "Read at " + usage.observedAt.formatted(date: .abbreviated, time: .standard)
     QuotaDashboard.record(source, usage)
@@ -339,8 +368,8 @@ private struct CollectionPanel: View {
         }.frame(width: 145)
       }
       Text(note(source)).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-      TimelineView(.periodic(from: .now, by: 10)) { context in
-        Text(model.status(source, now: context.date)).font(.caption).fixedSize(horizontal: false, vertical: true)
+      TimelineView(.periodic(from: .now, by: 10)) { _ in
+        Text(model.status(source, now: Date())).font(.caption).fixedSize(horizontal: false, vertical: true)
       }
     }.padding(12).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
   }
@@ -397,6 +426,12 @@ extension BackgroundCollection {
     precondition(restored.finish(.claude, snapshotToken, usage: reading, error: ""))
     precondition(restored.status(.claude, now: Date()).hasPrefix("Read at"))
     precondition(restored.status(.claude, now: Date().addingTimeInterval(121)).contains("expired"))
+    let mixed = CodexUsage(windows: reading.windows + [
+      CodexWindow(label: "Invalid", usedPercent: 101, resetsAt: nil, windowMinutes: 300)
+    ], observedAt: Date(), resetCredits: nil)
+    let mixedToken = restored.begin(.claude)!
+    precondition(restored.finish(.claude, mixedToken, usage: mixed, error: ""))
+    precondition(restored.status(.claude, now: Date().addingTimeInterval(121)).contains("expired"))
     let token = restored.begin(.claude)!
     precondition(restored.begin(.claude) == nil)
     restored.configure(.claude, enabled: false, minutes: 10)
@@ -408,16 +443,34 @@ extension BackgroundCollection {
     restored.configure(.claude, enabled: false, minutes: 10)
     precondition(!restored.finish(.claude, another, usage: nil, error: "ignored"))
     precondition(restored.dueSources(at: wake).isEmpty)
-    let original = ApprovedTool(command: "/a/codex", canonical: "/app/codex", explicitSelection: true)
+    ClaudeStatus.testFreshness()
+    let toolID = ApprovedTool.Identity(device: 1, inode: 2)
+    let original = ApprovedTool(command: "/a/codex", canonical: "/app/codex", explicitSelection: true, identity: toolID)
     restored.settings[QuotaSource.codex.id] = Schedule(enabled: true, minutes: 5, tool: original)
     restored.setInterval(.codex, minutes: 30)
     let saved = BackgroundCollection(directory: folder)
     precondition(saved.interval(.codex) == 30 && saved.approved(.codex, current: original) == original)
-    for alt in [ApprovedTool(command: "/b/codex", canonical: "/app/codex", explicitSelection: true),
-                ApprovedTool(command: "/a/codex", canonical: "/other/codex", explicitSelection: true),
-                ApprovedTool(command: "/a/codex", canonical: "/app/codex", explicitSelection: false)] {
+    for alt in [ApprovedTool(command: "/b/codex", canonical: "/app/codex", explicitSelection: true, identity: toolID),
+                ApprovedTool(command: "/a/codex", canonical: "/other/codex", explicitSelection: true, identity: toolID),
+                ApprovedTool(command: "/a/codex", canonical: "/app/codex", explicitSelection: false, identity: toolID)] {
       precondition(saved.approved(.codex, current: alt) == nil)
     }
+    let cli = folder.appendingPathComponent("codex")
+    try Data("fixture".utf8).write(to: cli)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+    let initial = ApprovedTool.resolve(cli, explicitSelection: true)!
+    var legacy = initial
+    legacy.identity = nil
+    saved.settings[QuotaSource.codex.id]?.tool = legacy
+    precondition(saved.approved(.codex, current: legacy) == nil)
+    saved.settings[QuotaSource.codex.id]?.tool = initial
+    precondition(saved.approved(.codex, current: initial) != nil)
+    try FileManager.default.moveItem(at: cli, to: folder.appendingPathComponent("old-cli"))
+    try Data("replacement".utf8).write(to: cli)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+    let replacement = ApprovedTool.resolve(cli, explicitSelection: true)!
+    precondition(initial.canonical == replacement.canonical && initial.identity != replacement.identity)
+    precondition(saved.approved(.codex, current: replacement) == nil)
     let command = folder.appendingPathComponent("fixture")
     let one = folder.appendingPathComponent("one")
     let two = folder.appendingPathComponent("two")
@@ -466,7 +519,9 @@ extension BackgroundCollection {
     for values in [["All models 120%"], ["All models 22%", "All models 32%"], ["Used 21% of daily limit"],
                    ["All models 30% of your daily limit"], ["All models 40% remaining"],
                    ["All models 40%, daily"], ["All models 120%", "All models 42%"],
-                   ["All models 11% of your weekly limit remaining"]] {
+                   ["All models 11% of your weekly limit remaining"],
+                   ["All models 60%", "You have used 14.5% of your weekly limit."],
+                   ["All models 60%", String(repeating: "x", count: 4096)]] {
       precondition((try? DuetPanelReader.weekly(values)) == nil)
     }
     let now = Date()

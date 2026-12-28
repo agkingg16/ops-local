@@ -76,7 +76,7 @@ enum ReportWindow {
       styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
     panel.isRestorable = false
     panel.isReleasedWhenClosed = false
-    panel.title = "Hardware report · Ops Local"
+    panel.title = "Hardware report · " + HistoryTransfer.profileLabel
     panel.contentMinSize = NSSize(width: 690, height: 440)
     var keys = Set(selection.map(\.route))
     if selection.contains(.network) { keys.insert("upload") }
@@ -100,6 +100,7 @@ private struct HardwareReportView: View {
   private func save() {
     let panel = NSSavePanel()
     panel.allowedContentTypes = [.commaSeparatedText]
+    panel.message = "Export hardware report from " + HistoryTransfer.profileLabel
     panel.nameFieldStringValue = "Ops-Local-\(Int(report.last.timeIntervalSince1970)).csv"
     panel.canCreateDirectories = true
     guard panel.runModal() == .OK, let url = panel.url else { return }

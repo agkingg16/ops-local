@@ -166,8 +166,17 @@ enum HistoryTests {
     precondition(cpu.points[1].count == 3 && cpu.points[1].bucket - cpu.points[0].bucket == 2)
     precondition(chart.latest?["cpu"] as? Double == 80 && chart.latest?["ram"] == nil)
     precondition(chart.series["ram"]?.count == 1 && chart.series["unknown"] == nil)
-    precondition(month.record(["at": 1_800_003_780, "cpu": -1]))
-    precondition(month.record(["at": 1_800_003_840, "cpu": 101]))
+    precondition(!month.record(["at": 1_800_003_780, "cpu": -1]))
+    precondition(!month.record(["at": 1_800_003_840, "cpu": 101]))
+    // Older versions accepted these readings. Seed them directly so the
+    // summary still has to distinguish invalid data from no samples.
+    var old: OpaquePointer?
+    precondition(sqlite3_open(folder.appendingPathComponent("history.sqlite3").path, &old) == SQLITE_OK)
+    precondition(sqlite3_exec(old, """
+      INSERT INTO samples(minute, at, cpu) VALUES
+        (1800003780/60,1800003780,-1),(1800003840/60,1800003840,101)
+      """, nil, nil, nil) == SQLITE_OK)
+    sqlite3_close(old)
     let invalidOnly = try month.cpuSummary(from: 1_800_003_780, through: 1_800_003_840)
     precondition(invalidOnly.mean == nil && invalidOnly.measured == 0 && invalidOnly.samples == 2)
     let mixed = try month.cpuSummary(from: 1_800_000_000, through: 1_800_003_840)
@@ -489,6 +498,29 @@ enum HistoryTests {
     precondition(snapshot[0].values == ["cpu": 8] && snapshot[1].values == ["gpu": 90])
     let cleared = try h.rows(hours: 1)
     precondition(cleared.isEmpty)
-    print("Verified nonblocking transfer callbacks, concurrent policy and sample changes, and snapshot isolation.")
+    let preview = h.importGeneration
+    do {
+      _ = try h.importSamples(generation: preview) { add in
+        try add(.init(at: base - 60, values: ["cpu": 13]))
+        DispatchQueue.global().async {
+          try! h.wipe()
+          precondition(h.record(["at": base, "cpu": 17]))
+          done.signal()
+        }
+        precondition(done.wait(timeout: .now() + 3) == .success)
+      }
+      preconditionFailure("Concurrent clear allowed a staged import")
+    } catch History.Failure.importCleared {}
+    let retained = try h.rows(hours: 1)
+    precondition(retained.count == 1 && retained.first?["cpu"] as? Double == 17)
+    do {
+      _ = try h.importSamples(generation: preview) { _ in preconditionFailure("Read stale preview") }
+      preconditionFailure("Queued import survived clear")
+    } catch History.Failure.importCleared {}
+    let fresh = try h.importSamples(generation: h.importGeneration) { add in
+      try add(.init(at: base - 60, values: ["cpu": 13]))
+    }
+    precondition(fresh.inserted == 1)
+    print("Verified transfer snapshot isolation, retention, clear during staging and stale preview rejection.")
   }
 }

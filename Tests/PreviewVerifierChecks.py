@@ -155,6 +155,7 @@ class DistributionAudit(unittest.TestCase):
         for name in ("Sources/HomeHub.swift", "Sources/BackgroundCollection.swift", "Sources/AppActivity.swift",
                      "Sources/UsageMetadata.swift", "Sources/QuotaDashboard.swift", "Sources/WorkflowResults.swift",
                      "Sources/ProfilePicker.swift", "Sources/DashboardPreferences.swift", "Sources/AppUpdates.swift", "Sources/DuetPanelReader.swift",
+                     "Sources/LayoutTransfer.swift", "Sources/HistoryTransfer.swift",
                      "scripts/install-local.sh", "scripts/audit.sh", "Tests/ProfileChecks.swift"):
             with self.subTest(name=name):
                 target = self.source / name

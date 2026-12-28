@@ -204,12 +204,90 @@ private struct TimelineRow: View {
   }
 }
 
+// One read of each authorized in-memory index per range, independent of
+// interval visibility and Git completion. Never retain session or model IDs.
+private struct TimelineSessions {
+  var lines: [String] = []
+  var coverage: String?
+  var range: Range<Date>?
+
+  var intervalLabel: String? {
+    guard let range else { return nil }
+    let style = Date.FormatStyle.dateTime.year().month().day().hour().minute().second().timeZone(.specificName(.short))
+    return "From " + range.lowerBound.formatted(style) + " until " + range.upperBound.formatted(style) + " (exclusive)"
+  }
+
+  static func line(_ value: UsageMetadataSummary) -> String {
+    let prefix = value.provider + " · "
+    if let status = value.status { return prefix + status }
+    guard value.updated != nil else { return prefix + "Waiting for a scan" }
+    var parts = [value.provider]
+    if value.events == 0 {
+      parts.append("No matching events")
+    } else {
+      parts.append(value.events == 1 ? "1 event" : "\(value.events.formatted()) events")
+      if value.sessions > 0 {
+        let unit = value.sessions == 1 ? "session" : "sessions"
+        parts.append("\(value.sessions.formatted()) identified \(unit)")
+      } else { parts.append("Session count unavailable") }
+      if value.incomplete < value.events { parts.append("\(value.tokens.formatted()) tokens") }
+      if let cost = value.estimate, cost.isFinite, cost >= 0, (1...value.events).contains(value.priced) {
+        let amount = cost > 0 && cost < 0.01 ? "<$0.01" : cost.formatted(.currency(code: "USD"))
+        parts.append("\(amount) est. (\(value.priced)/\(value.events) priced)")
+      }
+      if value.incomplete > 0 {
+        parts.append(value.incomplete == 1 ? "1 missing token count" : "\(value.incomplete.formatted()) missing token counts")
+      }
+    }
+    if value.partial || value.incomplete > 0 || value.unidentifiedEvents > 0 { parts.append("Partial") }
+    return parts.joined(separator: " · ")
+  }
+
+  mutating func read(_ intervals: [TimelineInterval], now: Date,
+                     usage: (Date, Date) -> [UsageMetadataSummary], gemini: (Date, Date) -> String?) {
+    self = Self()
+    guard let first = intervals.first, let last = intervals.last else { return }
+    let from = Date(timeIntervalSince1970: Double(first.start))
+    let to = Date(timeIntervalSince1970: Double(last.end))
+    let cutoff = Date(timeIntervalSince1970: ceil(now.timeIntervalSince1970 - 30 * 86400))
+    guard to > cutoff else {
+      coverage = "Outside the last 30 days"
+      return
+    }
+    let lower = max(from, cutoff)
+    range = lower..<to
+    lines = usage(lower, to).map(Self.line)
+    if let summary = gemini(lower, to) { lines.append(summary) }
+    if lines.isEmpty { coverage = "No enabled session sources" }
+    else if lower > from { coverage = "Partial range · last 30 days only" }
+  }
+}
+
 private struct TimelineSnapshot {
   var rows: [TimelineInterval]
   let hardwareFailed: Bool
-  let gitStatus: String
+  var gitStatus: String
   var quotaUnavailable: Bool
   let at: Date
+  var sessions = TimelineSessions()
+
+  // Redraws, Git completion and collapsed disclosures never walk the session indexes.
+  var sessionRequest: UUID?
+
+  mutating func invalidateSessions(expanded: Bool) {
+    sessions = TimelineSessions()
+    sessionRequest = expanded ? UUID() : nil
+  }
+
+  mutating func updateSessions(_ request: UUID, now: Date, days: Int, calendar: Calendar,
+                               usage: (Date, Date) -> [UsageMetadataSummary], gemini: (Date, Date) -> String?) {
+    guard sessionRequest == request, let end = rows.last?.end else { return }
+    // The hardware snapshot may predate a completed scan. Keep its selected
+    // calendar date but include newly observed events through the current second.
+    let day = Date(timeIntervalSince1970: Double(end - 1))
+    let periods = TimelineInterval.periods(ending: day, days: days, now: now, calendar: calendar)
+    sessions.read(periods, now: now, usage: usage, gemini: gemini)
+  }
 
   mutating func clearQuota() {
     quotaUnavailable = true
@@ -219,6 +297,14 @@ private struct TimelineSnapshot {
   @MainActor mutating func updateActivity() {
     for i in rows.indices {
       rows[i].updateActivity(apps: AppActivity.summary, runs: WorkflowResults.summary)
+    }
+  }
+
+  mutating func finishGit(_ git: GitActivityCounts, peaks: [Int: [String: Double]]?) {
+    gitStatus = Self.gitLabel(git)
+    quotaUnavailable = peaks == nil
+    for i in rows.indices {
+      rows[i].merge(git: git.complete ? git.perMinute : nil, peaks: peaks)
     }
   }
 
@@ -232,14 +318,18 @@ private struct TimelineSnapshot {
 
 private struct TimelineViewContent: View {
   @State private var date = Date()
+  @State private var followsToday = true
   @State private var days = 1
   @State private var hideGaps = false
+  @State private var sessionsExpanded = false
   @State private var snapshot: TimelineSnapshot?
   @State private var refreshID = UUID()
   @State private var failed = false
 
   init(ending: Date, days: Int) {
-    _date = State(initialValue: min(Date(), ending))
+    let selection = min(Date(), ending)
+    _date = State(initialValue: selection)
+    _followsToday = State(initialValue: Calendar.current.isDateInToday(selection))
     _days = State(initialValue: days == 7 ? 7 : 1)
   }
 
@@ -249,10 +339,20 @@ private struct TimelineViewContent: View {
     refreshID = UUID()
   }
 
+  private func select(_ chosen: Date) {
+    date = min(chosen, Date())
+    followsToday = Calendar.current.isDateInToday(date)
+    refresh()
+  }
+
+  private func calendarChanged() {
+    date = followsToday ? Date() : min(date, Date())
+    refresh()
+  }
+
   private func move(_ amount: Int) {
     guard let next = Calendar.current.date(byAdding: .day, value: amount, to: date) else { return }
-    date = min(max(next, Date(timeIntervalSince1970: 14 * 86400)), Date())
-    refresh()
+    select(max(next, Date(timeIntervalSince1970: 14 * 86400)))
   }
 
   @MainActor private func load() async {
@@ -267,21 +367,20 @@ private struct TimelineViewContent: View {
     }.value
     guard token == refreshID, !Task.isCancelled else { return }
     // Keep hardware usable during a slow or unavailable local repository read.
-    func publish(_ counts: [Int: Int]?, status: String) {
-      // A user can clear quota history while the Git read is suspended.
-      let quota = QuotaDashboard.peaks(from: from, to: to)
-      var rows = measurements ?? intervals
-      for i in rows.indices { rows[i].merge(git: counts, peaks: quota) }
-      snapshot = TimelineSnapshot(rows: rows, hardwareFailed: measurements == nil, gitStatus: status,
-                                  quotaUnavailable: quota == nil, at: at)
-      snapshot?.updateActivity()
-    }
-    publish(nil, status: "Checking local Git activity…")
+    let quota = QuotaDashboard.peaks(from: from, to: to)
+    var rows = measurements ?? intervals
+    for i in rows.indices { rows[i].merge(git: nil, peaks: quota) }
+    var report = TimelineSnapshot(rows: rows, hardwareFailed: measurements == nil,
+                                  gitStatus: "Checking local Git activity…", quotaUnavailable: quota == nil, at: at)
+    report.updateActivity()
+    report.invalidateSessions(expanded: sessionsExpanded)
+    snapshot = report
     try? await Task.sleep(nanoseconds: 200_000_000)
     guard token == refreshID, !Task.isCancelled else { return }
     let git = await GitActivity.counts(from: from, to: to)
     guard token == refreshID, !Task.isCancelled else { return }
-    publish(git.complete ? git.perMinute : nil, status: TimelineSnapshot.gitLabel(git))
+    // Start from the current snapshot so revocations during the Git read stick.
+    snapshot?.finishGit(git, peaks: QuotaDashboard.peaks(from: from, to: to))
   }
 
   private var controls: some View {
@@ -294,12 +393,12 @@ private struct TimelineViewContent: View {
       Button { move(-days) } label: {
         Label("Previous period", systemImage: "chevron.left")
       }.labelStyle(.iconOnly).disabled(date.timeIntervalSince1970 <= 14 * 86400)
-      DatePicker("Ending", selection: Binding(get: { date }, set: { date = $0; refresh() }),
+      DatePicker("Ending", selection: Binding(get: { date }, set: select),
         in: Date(timeIntervalSince1970: 14 * 86400)...Date(), displayedComponents: .date)
       Button { move(days) } label: {
         Label("Next period", systemImage: "chevron.right")
       }.labelStyle(.iconOnly).disabled(Calendar.current.isDateInToday(date))
-      Button("Today") { date = Date(); refresh() }
+      Button("Today") { select(Date()) }
       Button(action: refresh) { Label("Refresh", systemImage: "arrow.clockwise") }
         .labelStyle(.iconOnly).keyboardShortcut("r")
     }
@@ -308,6 +407,45 @@ private struct TimelineViewContent: View {
   @ViewBuilder private func table(_ report: TimelineSnapshot) -> some View {
     let rows = report.rows.filter { !hideGaps || $0.hasData }
     let count = report.rows.reduce(0) { $0 + $1.samples }
+    DisclosureGroup(isExpanded: Binding(get: { sessionsExpanded }, set: { open in
+      sessionsExpanded = open
+      snapshot?.invalidateSessions(expanded: open)
+    })) {
+      VStack(alignment: .leading, spacing: 4) {
+        if let interval = report.sessions.intervalLabel {
+          Text(interval).foregroundStyle(.secondary).font(.caption)
+        } else if report.sessions.coverage == nil {
+          Text("Updating session totals…").foregroundStyle(.secondary)
+        }
+        ForEach(report.sessions.lines, id: \.self) { line in
+          Text(line).fixedSize(horizontal: false, vertical: true)
+        }
+        HStack {
+          Button("Session activity…") { UsageMetadata.show() }
+          Button("Gemini CLI sessions…") { GeminiSessions.show() }
+          Spacer()
+          Text("From local scans · independent of interval filters").foregroundStyle(.secondary)
+        }
+      }.padding(.top, 4).font(.callout).privacySensitive()
+    } label: {
+      HStack {
+        Text(days == 1 ? "AI sessions · selected day" : "AI sessions · selected 7 days").fontWeight(.medium)
+        if let coverage = report.sessions.coverage { Text(coverage).foregroundStyle(.secondary) }
+      }
+    }
+    .task(id: report.sessionRequest) {
+      guard let request = report.sessionRequest else { return }
+      // A single source change can post several synchronous notifications.
+      // Drop old results immediately, then read the latest authorized state once.
+      do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+      while !Task.isCancelled && sessionsExpanded && snapshot?.sessionRequest == request {
+        snapshot?.updateSessions(request, now: Date(), days: days, calendar: .current,
+                                 usage: UsageMetadata.overview(from:to:), gemini: GeminiSessions.summary)
+        guard snapshot?.sessions.lines.isEmpty == false else { return }
+        // Recheck freshness even if an enabled collector fails to notify.
+        do { try await Task.sleep(for: .seconds(60)) } catch { return }
+      }
+    }
     HStack {
       Text(report.hardwareFailed ? "Hardware history unavailable" : "\(count.formatted()) saved hardware " + (count == 1 ? "sample" : "samples"))
         .foregroundStyle(report.hardwareFailed ? Color.orange : Color.primary)
@@ -345,7 +483,7 @@ private struct TimelineViewContent: View {
     HStack {
       Toggle("Hide empty intervals", isOn: $hideGaps).toggleStyle(.checkbox)
       Spacer()
-      Text("Read \(report.at.formatted(date: .abbreviated, time: .standard))")
+      Text("Hardware snapshot · \(report.at.formatted(date: .abbreviated, time: .standard))")
         .foregroundStyle(.secondary)
     }.font(.callout)
   }
@@ -376,17 +514,38 @@ private struct TimelineViewContent: View {
     .onReceive(NotificationCenter.default.publisher(for: Notification.Name("opsLocalQuotaHistoryCleared"))) { _ in
       snapshot?.clearQuota()
     }
+    .onReceive(NotificationCenter.default.publisher(for: Notification.Name("opsLocalSessionsChanged"))) { _ in
+      if sessionsExpanded { snapshot?.invalidateSessions(expanded: true) }
+    }
+    .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+      calendarChanged()
+    }
+    .onReceive(NotificationCenter.default.publisher(for: .NSSystemClockDidChange)) { _ in calendarChanged() }
+    .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in calendarChanged() }
+    .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in calendarChanged() }
+    .onReceive(NotificationCenter.default.publisher(for: Notification.Name("opsLocalHardwareImported"))
+      .receive(on: RunLoop.main)) { _ in refresh() }
     .onReceive(NotificationCenter.default.publisher(for: Notification.Name("opsLocalActivityChanged"))) { _ in
       // Activity saves are frequent. Replace only these aggregates, without rereading Git.
       snapshot?.updateActivity()
     }
-    .task(id: refreshID) { await load() }
+    .task(id: refreshID) {
+      do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+      await load()
+    }
   }
 }
 
 @MainActor
 enum ActivityTimeline {
   private static var window: NSWindow?
+  private final class CloseHandler: NSObject, NSWindowDelegate {
+    func windowWillClose(_ notification: Notification) {
+      // Release the hosting view and cancel its freshness task on close.
+      (notification.object as? NSWindow)?.contentView = nil
+    }
+  }
+  private static let closeHandler = CloseHandler()
 
   static func historyCleared() {
     window?.close()
@@ -399,6 +558,7 @@ enum ActivityTimeline {
     panel.title = profileName.map { "Timeline · \($0)" } ?? "Timeline · Ops Local"
     panel.isRestorable = false
     panel.isReleasedWhenClosed = false
+    panel.delegate = closeHandler
     let host = NSHostingView(rootView: TimelineViewContent(ending: ending, days: days))
     host.sizingOptions = []
     let size = panel.contentLayoutRect.size
@@ -433,6 +593,46 @@ enum ActivityTimeline {
     let partial = TimelineInterval.periods(ending: now, days: 1,
       now: Date(timeIntervalSince1970: Double(start + 3600)), calendar: calendar)
     precondition(partial.count == 2 && partial[0].slots == 60 && partial[1].slots == 1)
+    var sessions = TimelineSessions()
+    var usageReads = 0, geminiReads = 0
+    let enabled = UsageMetadataSummary(provider: "Example", events: 2, sessions: 1, tokens: 0,
+                                       incomplete: 1, updated: now)
+    sessions.read(week, now: now, usage: { from, to in
+      usageReads += 1
+      precondition(from == day(10, 26) && to == now)
+      return [enabled]
+    }, gemini: { from, to in
+      geminiReads += 1
+      precondition(from == day(10, 26) && to == now)
+      return "Gemini CLI · Scan stale"
+    })
+    precondition(usageReads == 1 && geminiReads == 1 && sessions.lines.count == 2)
+    precondition(sessions.lines[0].contains("0 tokens") && sessions.lines[0].contains("Partial"))
+    precondition(sessions.lines[1].contains("Scan stale"))
+    var priced = enabled
+    priced.priced = 1
+    priced.estimate = 0.0003
+    precondition(TimelineSessions.line(priced).contains("<$0.01 est. (1/2 priced)"))
+    precondition(!TimelineSessions.line(enabled).contains("priced"))
+    var incomplete = enabled
+    incomplete.incomplete = 2
+    precondition(!TimelineSessions.line(incomplete).contains("0 tokens"))
+    incomplete.status = "Scan stale"
+    precondition(TimelineSessions.line(incomplete) == "Example · Scan stale")
+    sessions.read(week, now: now, usage: { _, _ in [] }, gemini: { _, _ in nil })
+    precondition(sessions.lines.isEmpty && sessions.coverage == "No enabled session sources")
+    sessions.read(fall, now: now, usage: { from, to in
+      precondition(to.timeIntervalSince(from) == 25 * 3600)
+      return [UsageMetadataSummary(provider: "Example", updated: now)]
+    }, gemini: { _, _ in nil })
+    precondition(sessions.lines.first?.contains("No matching events") == true)
+    sessions.read(week, now: now.addingTimeInterval(28 * 86400), usage: { from, to in
+      precondition(to.timeIntervalSince(from) == 2 * 86400)
+      return [enabled]
+    }, gemini: { _, _ in nil })
+    precondition(sessions.coverage?.contains("Partial range") == true)
+    sessions.read(spring, now: now, usage: { _, _ in fatalError() }, gemini: { _, _ in fatalError() })
+    precondition(sessions.lines.isEmpty && sessions.coverage?.contains("Outside") == true)
     // Repeated local hours must not share either source. Revocation clears both.
     var activity = Array(fall[1...3])
     let boundary = Date(timeIntervalSince1970: Double(activity[1].start))
@@ -474,6 +674,27 @@ enum ActivityTimeline {
     precondition(rows[0].commits == 3 && rows[0].quotas["Codex"] == 0)
     precondition(rows[1].commits == 3 && rows[1].quotas["Codex"] == 74)
     var published = TimelineSnapshot(rows: rows, hardwareFailed: false, gitStatus: "Git", quotaUnavailable: false, at: now)
+    // Opening, a burst of notifications and immediate collapse must leave
+    // no readable stale request. Only the last ticket may run either reader.
+    var rolling = TimelineSnapshot(rows: partial, hardwareFailed: false, gitStatus: "Git",
+                                   quotaUnavailable: true, at: Date(timeIntervalSince1970: Double(start + 3600)))
+    let later = Date(timeIntervalSince1970: Double(start + 4000))
+    rolling.invalidateSessions(expanded: true)
+    let obsolete = rolling.sessionRequest!
+    rolling.invalidateSessions(expanded: true)
+    rolling.updateSessions(obsolete, now: later, days: 1, calendar: calendar,
+                           usage: { _, _ in fatalError() }, gemini: { _, _ in fatalError() })
+    let current = rolling.sessionRequest!
+    rolling.updateSessions(current, now: later, days: 1, calendar: calendar,
+      usage: { from, to in
+        precondition(from.timeIntervalSince1970 == Double(start) && to == later.addingTimeInterval(1))
+        return [enabled]
+      }, gemini: { _, _ in nil })
+    precondition(rolling.sessions.lines.count == 1 && rolling.sessions.intervalLabel != nil)
+    rolling.invalidateSessions(expanded: false)
+    precondition(rolling.sessions.lines.isEmpty && rolling.sessions.range == nil && rolling.sessionRequest == nil)
+    rolling.updateSessions(current, now: later, days: 1, calendar: calendar,
+                           usage: { _, _ in fatalError() }, gemini: { _, _ in fatalError() })
     published.clearQuota()
     precondition(published.quotaUnavailable && published.rows.allSatisfy { $0.quotas.isEmpty })
     precondition(published.rows[1].commits == 3 && published.rows[1].cpu.peak == 90)
@@ -487,6 +708,12 @@ enum ActivityTimeline {
     precondition(TimelineSnapshot.gitLabel(noSelection).contains("No repositories"))
     let one = GitActivityCounts(repositories: 1, unavailable: 0, perMinute: [first: 1])
     precondition(TimelineSnapshot.gitLabel(one).contains("1 commit in 1 repository"))
+    published.sessions.read(rows, now: now, usage: { _, _ in [enabled] }, gemini: { _, _ in "Gemini CLI" })
+    precondition(published.sessions.lines.count == 2)
+    published.sessions.read(rows, now: now, usage: { _, _ in [] }, gemini: { _, _ in nil })
+    published.finishGit(one, peaks: nil)
+    precondition(published.sessions.lines.isEmpty && published.rows[0].commits == 1)
+    precondition(published.quotaUnavailable && published.rows[0].quotas.isEmpty)
     calendar.timeZone = TimeZone(identifier: "America/Santiago")!
     let gap = day(9, 6)
     precondition(calendar.component(.hour, from: gap) == 1)
@@ -513,7 +740,7 @@ enum ActivityTimeline {
     host.sizingOptions = []
     host.frame = NSRect(x: 0, y: 0, width: 728, height: 104)
     host.layoutSubtreeIfNeeded()
-    print("Timeline passed 23/25-hour days, midnight gaps, half-hour transitions, sparse hardware, Git and quota boundaries, optional activity and revocation, measured zero and missing readings.")
+    print("Timeline passed 23/25-hour days, midnight gaps, half-hour transitions, sparse hardware, Git and quota boundaries, session refresh coalescing, price coverage, optional activity and revocation, measured zero and missing readings.")
   }
   #endif
 }
