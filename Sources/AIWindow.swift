@@ -160,14 +160,22 @@ enum AIWindow {
     let guide = Bundle.main.url(forResource: "CLAUDE_CODE", withExtension: "md")
     let executable = Bundle.main.executableURL
       ?? URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
-    let command = StorageProfile.statusLineCommand(executable: executable, profile: profileName)
+    guard let command = StorageProfile.statusLineCommand(executable: executable, profile: profileName)
+    else {
+      alert.messageText = "Move Ops Local to Applications first"
+      alert.informativeText =
+        "This copy is running from a temporary location. Quit Ops Local, move the app to Applications, then reopen it and copy the status line setting."
+      alert.addButton(withTitle: "OK")
+      alert.runModal()
+      return
+    }
     let setting = ["statusLine": ["type": "command", "command": command]]
     guard let data = try? JSONSerialization.data(withJSONObject: setting, options: [.prettyPrinted, .sortedKeys]),
       let text = String(data: data, encoding: .utf8)
     else { return }
     let destination = profileName.map { "the \($0) profile" } ?? "your default Ops Local profile"
     alert.informativeText =
-      "Copy the setting for \(destination), then merge it into your Claude Code settings. If you already have a status line, see the guide first."
+      "Copy the setting for \(destination), then merge it into your Claude Code settings. If you move the app, copy the setting again. If you already have a status line, see the guide first."
     alert.addButton(withTitle: "Copy Setting")
     if guide != nil { alert.addButton(withTitle: "Open Guide") }
     alert.addButton(withTitle: "Cancel")

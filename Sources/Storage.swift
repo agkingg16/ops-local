@@ -16,7 +16,14 @@ enum StorageProfile {
     return arguments[1].lowercased()
   }
 
-  static func statusLineCommand(executable: URL, profile: String?) -> String {
+  static func statusLineCommand(executable: URL, profile: String?) -> String? {
+    // A copied command outlives this process, including a macOS translocation.
+    let path = executable.standardizedFileURL.path
+    guard executable.isFileURL,
+      !path.hasPrefix("/tmp/"), !path.hasPrefix("/private/tmp/"),
+      !path.hasPrefix("/var/folders/"), !path.hasPrefix("/private/var/folders/"),
+      !path.contains("/AppTranslocation/"), !path.contains("/.build/package.")
+    else { return nil }
     func shellQuote(_ value: String) -> String {
       "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
@@ -96,8 +103,13 @@ func holdProfileLock(in profile: URL) throws -> FileHandle {
 }
 
 enum Onboarding {
-  static let welcomed = "welcomed"
   static let completed = "setupGuideCompleted"
+
+  // Earlier releases recorded "welcomed" before the window even appeared.
+  // Only an explicit Done action completes setup for this profile.
+  static func needsQuickStart(profile: URL? = profileName == nil ? nil : liveState) -> Bool {
+    !value(completed, profile: profile)
+  }
 
   static func value(_ key: String, profile: URL? = profileName == nil ? nil : liveState) -> Bool {
     if let profile {

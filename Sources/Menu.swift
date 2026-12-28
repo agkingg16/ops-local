@@ -216,12 +216,7 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     buildPanel()
     applyItems()
     store.start { [weak self] row in self?.update(row) }
-    if !Onboarding.value(Onboarding.welcomed) {
-      do { try Onboarding.set(true, for: Onboarding.welcomed) } catch {
-        fputs("Could not save first-launch settings\n", stderr)
-      }
-      Dashboard.show(metric: .cpu)
-    }
+    if Onboarding.needsQuickStart() { Dashboard.show(metric: .cpu) }
   }
   private func applyItems() {
     for widget in Widget.allCases.reversed() {

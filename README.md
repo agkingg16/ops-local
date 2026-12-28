@@ -1,15 +1,22 @@
 # Ops Local
 
-A small, local-first Mac monitor with optional AI usage checks. Runs as a menu bar app on Apple Silicon. It needs no database server or cloud account for hardware monitoring.
+Watch CPU, memory, storage, graphics, network and battery from your Mac’s menu bar. Choose the meters you want and inspect their history locally. Hardware monitoring works offline without a login.
+
+**[Download Ops Local for Mac](https://github.com/agkingg16/ops-local/releases/latest)** · Apple silicon · macOS 14 or newer · [MIT](LICENSE)
+
+## Install the Mac app
+
+1. In **Assets**, download **Ops-Local-0.5.1-arm64.zip**.
+2. Unzip it. Quit any earlier copy and move **Ops Local.app** into **Applications** before opening it. For a user-only installation, use `~/Applications`.
+3. Open the app and choose your meters in **Quick Start**. Click a meter in the menu bar to return to the dashboard. There is no permanent Dock icon.
+
+No Xcode or terminal commands are needed for the packaged app. If you move the app after configuring the Claude Code status line, copy the setting again from the new location. See [Privacy and removal](PRIVACY.md).
 
 ## Choose your setup
 
 - **Hardware only** works offline. Choose the meters you want in Quick Start.
 - **Hardware and AI usage** adds checks for your own installed tools. [Connection guide](AI_SETUP.md)
 - **Separate setups** use [named profiles](#profiles) to keep preferences and history apart.
-
-This preview is for Apple silicon Macs. It does not contain a hosted service,
-a business dashboard, or another user's history. [Privacy and removal](PRIVACY.md)
 
 ## Build on your Mac
 
@@ -121,7 +128,7 @@ without a Git checkout or a build. Obtain the verifier and the archive's
 SHA-256 sidecar through a trusted channel.
 
 ```sh
-python3 -B scripts/verify-preview.py Ops-Local-0.5.0-arm64-local.zip Ops-Local-0.5.0-arm64-local.zip.sha256
+python3 -B scripts/verify-preview.py Ops-Local-0.5.1-arm64-local.zip Ops-Local-0.5.1-arm64-local.zip.sha256
 ```
 
 It checks the archive entries and signatures before running the packaged
