@@ -54,6 +54,17 @@ if arguments.contains("--claude-statusline") {
     #if OPS_TEST
       Capacity.check()
     #endif
+    for (flag, expected) in [(Int32(1), "Normal"), (2, "Warning"), (4, "Critical")] {
+      let level = LivePressure(rawValue: flag)!
+      let fields: Fields = ["ram": 6, "ram_pct": 75, "pressure": level]
+      precondition(Widget.ram.format(fields).1 == "Memory pressure · " + expected)
+      precondition(MeterSelection.shared.reading(.ram, fields).spoken.contains("Memory pressure " + expected))
+    }
+    precondition(LivePressure(rawValue: 3) == nil)
+    precondition(Widget.ram.format(["ram_pct": 99]).1.hasSuffix("Unavailable"))
+    let hot = Widget.temperature.menuReading(["cpu_temp_c": 100], alternate: true)
+    precondition(hot.value == "212°" && hot.label == "CPU °F" && hot.spoken.contains("Fahrenheit"))
+    precondition(Widget.temperature.menuReading([:], alternate: true).value == "—")
     var a = Counters()
     var b = Counters()
     a.data[1] = (1, 1)
@@ -90,6 +101,7 @@ if arguments.contains("--claude-statusline") {
     _ = sampler.read()
     Thread.sleep(forTimeInterval: 2)
     let sample = sampler.read()
+    print("pressure", (sample["pressure"] as? LivePressure)?.label ?? "Unavailable")
     let keys = [
       "cpu", "ram", "total", "free", "disk", "disk_used", "read", "write", "download", "upload",
       "gpu", "battery",

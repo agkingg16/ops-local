@@ -211,6 +211,45 @@ enum AskChecks {
       try restored.add(SavedQuestion(title: "Test \(n)", question: "test"))
     }
     precondition((try? restored.add(entry)) == nil)
+    let firstFour = Array(restored.items.suffix(4))
+    for item in firstFour { try restored.togglePin(item) }
+    precondition(restored.pinCount == 4)
+    let fifth = restored.items[0]
+    precondition((try? restored.togglePin(fifth)) == nil)
+    let pinned = try QuestionLibrary(profile: folder)
+    precondition(pinned.ordered.prefix(4).map(\.id) == firstFour.map(\.id))
+    precondition(pinned.ordered[4] == fifth)
+    let otherCheck = try QuestionLibrary(profile: other)
+    precondition(otherCheck.pinCount == 0)
+    try restored.togglePin(pinned.ordered[0])
+    try restored.togglePin(fifth)
+    precondition(restored.ordered[0].id == fifth.id)
+    let oldItem = restored.ordered[0]
+    let beforeEdit = restored
+    precondition((try? restored.edit(oldItem, title: restored.ordered[1].title, question: "duplicate")) == nil)
+    precondition((try? restored.edit(oldItem, title: "Empty", question: "  ")) == nil)
+    precondition(restored.items == beforeEdit.items)
+    try restored.edit(oldItem, title: "Week planning", question: "Which metrics matter?")
+    let changed = try QuestionLibrary(profile: folder)
+    precondition(changed.items.count == QuestionLibrary.limit && changed.ordered[0].isPinned)
+    precondition(changed.ordered[0].title == "Week planning" && changed.ordered[0].question == "Which metrics matter?")
+    try restored.edit(changed.ordered[0], title: "WEEK PLANNING", question: "Updated")
+    precondition(restored.ordered[0].question == "Updated" && restored.ordered[0].isPinned)
+    var stale = beforeEdit
+    precondition((try? stale.edit(oldItem, title: "Bad", question: "Overwrites a new edit")) == nil)
+    let verifiedEdits = try QuestionLibrary(profile: folder)
+    precondition(verifiedEdits.items == restored.items)
+    print("Shortcut editing preserved pin and order at capacity, rejected duplicate names and stale writes.")
+    try restored.remove(restored.ordered[0])
+    precondition(restored.pinCount == 3)
+    // Simulate a malformed profile and an earlier profile without pin metadata.
+    let invalidPins = (0..<5).map { SavedQuestion(title: "Test \($0)", question: "test", pinned: true) }
+    try JSONEncoder().encode(invalidPins).write(to: saved)
+    precondition((try? QuestionLibrary(profile: folder)) == nil)
+    try Data(#"[{"question":"Sample","title":"Legacy"}]"#.utf8).write(to: saved)
+    let legacy = try QuestionLibrary(profile: folder)
+    precondition(legacy.ordered.first?.question == "Sample" && legacy.pinCount == 0)
+    print("Question pins passed old-file compatibility, profile isolation, ordering, limits and removal.")
     try Data("invalid".utf8).write(to: saved)
     precondition((try? QuestionLibrary(profile: folder)) == nil)
     try files.createSymbolicLink(at: other.appendingPathComponent("questions.json"), withDestinationURL: saved)

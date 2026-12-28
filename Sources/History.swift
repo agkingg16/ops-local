@@ -143,6 +143,9 @@ final class History: @unchecked Sendable {
   // summary statistics always come from individual observations.
   struct Chart {
     let hours: Int
+    // Frozen windows end at a specific second. The latest window follows the clock.
+    var through: Int?
+    var earlierEnd: Int?
     var latest: Fields?
     var sampleCount = 0
     var series: [String: Series] = [:]
@@ -159,10 +162,12 @@ final class History: @unchecked Sendable {
     }
   }
 
-  func chart(hours: Int, keys: [String]) throws -> Chart {
+  func chart(hours: Int, keys: [String], through: Int? = nil) throws -> Chart {
     guard Self.chartHours.contains(hours) else { throw Failure.invalidRange }
-    var chart = Chart(hours: hours)
-    try eachRow(hours: hours, keys: keys) { row, at in
+    var chart = Chart(hours: hours, through: through)
+    try eachRow(hours: hours, keys: keys, through: through, onEarlier: { earlier in
+      chart.earlierEnd = earlier
+    }) { row, at in
       chart.append(row, at: at)
     }
     return chart
@@ -176,7 +181,8 @@ final class History: @unchecked Sendable {
     return rows
   }
 
-  private func eachRow(hours: Int, keys: [String]?, visit: (Fields, Int) -> Void) throws {
+  private func eachRow(hours: Int, keys: [String]?, through: Int? = nil,
+                       onEarlier: ((Int) -> Void)? = nil, visit: (Fields, Int) -> Void) throws {
     guard (1...720).contains(hours) else { throw Failure.invalidRange }
     let selected = Self.metrics.filter { keys?.contains($0) ?? true }
     let columns = (["at"] + selected).map(Self.quoted).joined(separator: ",")
@@ -187,12 +193,35 @@ final class History: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     let now = clock()
-    let start = now - hours * 3600
+    let end = through ?? now
+    guard end >= 0, end <= now else { throw Failure.invalidRange }
+    let span = hours * 3600
+    // Existing current-window queries include both endpoints. Earlier pages
+    // exclude the next page's first second, so touching windows never overlap.
+    let start = end - span + (through == nil ? 0 : 1)
     return try database { db in
+      if let onEarlier, start > 0 {
+        // Seek by the integer primary key, skipping entirely empty intervals.
+        try statement("""
+          SELECT "at" FROM samples
+          WHERE minute <= ? AND "at" < ? AND "at" >= 0 ORDER BY minute DESC LIMIT 1
+          """, db) { stmt in
+          sqlite3_bind_int64(stmt, 1, Int64(start / 60))
+          sqlite3_bind_int64(stmt, 2, Int64(start))
+          switch sqlite3_step(stmt) {
+          case SQLITE_ROW:
+            let previous = Int(sqlite3_column_int64(stmt, 0))
+            let skipped = (start - 1 - previous) / span
+            onEarlier(start - 1 - skipped * span)
+          case SQLITE_DONE: break
+          default: throw Failure.storage
+          }
+        }
+      }
       try statement(query, db) { stmt in
         sqlite3_bind_int64(stmt, 1, Int64(start / 60))
         sqlite3_bind_int64(stmt, 2, Int64(start))
-        sqlite3_bind_int64(stmt, 3, Int64(now))
+        sqlite3_bind_int64(stmt, 3, Int64(end))
         while true {
           switch sqlite3_step(stmt) {
           case SQLITE_ROW:

@@ -80,6 +80,25 @@ enum HistoryTests {
     precondition(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == 3)
     sqlite3_finalize(stmt)
     sqlite3_close(db)
+    // The first two samples are a minute apart, 30 days before the latest.
+    // The earlier 30-day window includes the first, never the boundary row.
+    let currentMonth = try history.chart(hours: 720, keys: ["cpu", "gpu"])
+    precondition(currentMonth.earlierEnd == first)
+    let previousMonth = try history.chart(hours: 720, keys: ["cpu"], through: currentMonth.earlierEnd)
+    precondition(previousMonth.sampleCount == 1 && previousMonth.latest?["at"] as? Int == first)
+    precondition(previousMonth.earlierEnd == nil)
+    let currentHour = try history.chart(hours: 1, keys: ["cpu"])
+    let earlier = try history.chart(hours: 1, keys: ["cpu"], through: currentHour.earlierEnd)
+    precondition(earlier.sampleCount == 1 && earlier.earlierEnd == first)
+    let oldest = try history.chart(hours: 1, keys: ["cpu"], through: earlier.earlierEnd)
+    precondition(oldest.sampleCount == 1 && oldest.earlierEnd == nil)
+    precondition(earlier.latest?["cpu"] as? Double == 17)
+    for invalidEnd in [-1, now + 1] {
+      do {
+        _ = try history.chart(hours: 1, keys: ["cpu"], through: invalidEnd)
+        preconditionFailure("Invalid page end")
+      } catch History.Failure.invalidRange {}
+    }
     let settings = liveState.appendingPathComponent("settings.json")
     try Data("{}".utf8).write(to: settings)
     try history.wipe()

@@ -11,7 +11,7 @@ enum Dashboard {
     let id = metric.rawValue
     DispatchQueue.main.async {
       model.metric = Widget(rawValue: id) ?? .cpu
-      model.load()
+      model.goToLatest()
       if window == nil {
         let panel = NSWindow(
           contentRect: NSRect(x: 0, y: 0, width: 930, height: 780),
@@ -152,6 +152,37 @@ enum Dashboard {
       model.finishQuickStart()
       precondition(model.setupCompleted && Onboarding.value(Onboarding.completed, profile: profile))
       print("Dashboard reopened Quick Start from AI options and saved completion only on Done")
+
+      let reference = 1_800_000_000
+      let anchor = History(directory: profile, clock: { reference })
+      try anchor.remember(hours: 1)
+      for offset in [18000, 7200, 0] {
+        precondition(anchor.record(["at": reference - offset, "cpu": 10 + offset / 3600]))
+      }
+      let pages = DashboardModel(onboardingProfile: profile, meters: meters, history: anchor)
+      func waitForPage(_ end: Int?, _ value: Double) {
+        wait(for: { !pages.pending }, "History navigation timed out")
+        precondition(pages.failure == nil && pages.chart.through == end)
+        precondition(pages.chart.latest?["cpu"] as? Double == value)
+        let trend = TrendView(metric: .cpu, chart: pages.chart)
+        precondition(trend.historical == (end != nil))
+        if let end { precondition(trend.end == Double(end)) }
+      }
+      pages.load()
+      waitForPage(nil, 10)
+      pages.previousPage()
+      waitForPage(reference - 3601, 12)
+      pages.previousPage()
+      waitForPage(reference - 14401, 15)
+      precondition(pages.chart.earlierEnd == nil)
+      pages.load()
+      waitForPage(reference - 14401, 15)
+      pages.nextPage()
+      waitForPage(reference - 3601, 12)
+      pages.goToLatest()
+      waitForPage(nil, 10)
+      precondition(pages.pageEnds.isEmpty && anchor.preferredHours() == 1)
+      print("Dashboard skipped empty periods, retained inspection on refresh and returned to now.")
     }
 
     @MainActor private static func testUsageFixture() throws {
@@ -236,6 +267,7 @@ enum Dashboard {
         ], at: timestamp)
       }
       precondition(sample.chart.series["cpu"]?.points.count == 45)
+      sample.chart.through = Int(Date.now.timeIntervalSince1970)
       let trend = TrendView(metric: .cpu, chart: sample.chart)
       let point = Reading(bucket: 100, time: 180_060, value: 25, count: 3)
       let label = trend.describe(point)
@@ -287,6 +319,8 @@ private enum DashboardSection: Hashable {
 @MainActor private final class DashboardModel: ObservableObject {
   @Published var chart: History.Chart
   @Published var rangeSaveFailed = false
+  // A session-local stack preserves the exact route back across sleeping periods.
+  @Published private(set) var pageEnds: [Int] = []
   @Published var metric = Widget.cpu
   @Published var hours: Int
   @Published var pending = false
@@ -343,8 +377,28 @@ private enum DashboardSection: Hashable {
     } catch { rangeSaveFailed = true }
   }
 
+  func previousPage() {
+    guard !pending, let earlier = chart.earlierEnd else { return }
+    pageEnds.append(earlier)
+    load()
+  }
+
+  func nextPage() {
+    guard !pending, !pageEnds.isEmpty else { return }
+    pageEnds.removeLast()
+    load()
+  }
+
+  func goToLatest() {
+    guard !pending else { return }
+    pageEnds.removeAll()
+    load()
+  }
+
   func load(clear: Bool = false) {
     guard !pending else { return }
+    if clear { pageEnds.removeAll() }
+    let through = pageEnds.last
     pending = true
     failure = nil
     let range = hours
@@ -354,7 +408,7 @@ private enum DashboardSection: Hashable {
         let keys = Widget.allCases.map { metric in
           metric == .ram ? "ram_adjusted" : metric == .ssd ? "disk_available" : metric.route
         }
-        var next = try history.chart(hours: range, keys: keys)
+        var next = try history.chart(hours: range, keys: keys, through: through)
         for (alias, key) in [("ram", "ram_adjusted"), ("free", "disk_available")] {
           let latest = next.latest?[key]
           next.latest?[alias] = latest
@@ -369,7 +423,7 @@ private enum DashboardSection: Hashable {
         }
       } catch {
         DispatchQueue.main.async {
-          self.chart = History.Chart(hours: range)
+          self.chart = History.Chart(hours: range, through: through)
           self.failure =
             clear ? "Couldn’t clear the local history." : "Couldn’t read the local history."
           self.pending = false
@@ -517,12 +571,21 @@ private struct DashboardView: View {
               }
             }.panelStyle()
           }
+          pageControls
           HStack(spacing: 6) {
             if let error = model.failure {
               Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
             } else if model.pending {
               ProgressView().controlSize(.small)
               Text("Reading local samples…")
+            } else if model.chart.through != nil {
+              if let last = model.chart.latest, let ts = number(last, "at") {
+                let date = Date(timeIntervalSince1970: ts)
+                Label("Last sample in period \(date.formatted(date: .abbreviated, time: .standard))",
+                  systemImage: "clock.arrow.circlepath")
+              } else {
+                Text("No samples in this period")
+              }
             } else if let last = model.chart.latest, let ts = number(last, "at") {
               let date = Date(timeIntervalSince1970: ts)
               switch SampleState.status(last, meter: model.metric, now: .now) {
@@ -556,7 +619,7 @@ private struct DashboardView: View {
             ForEach(Widget.allCases, id: \.rawValue) { item in metricButton(item) }
           }
           TrendView(metric: model.metric, chart: model.chart)
-            .id("\(model.chart.hours)-\(model.metric.rawValue)")
+            .id("\(model.chart.hours)-\(model.chart.through ?? 0)-\(model.metric.rawValue)")
           VStack(alignment: .leading, spacing: 12) {
             Text("Optional AI connections").font(.headline)
             Text(
@@ -622,6 +685,34 @@ private struct DashboardView: View {
     }
   }
 
+  private var pageControls: some View {
+    HStack(spacing: 8) {
+      Button(action: model.previousPage) {
+        Label("Previous period", systemImage: "chevron.left")
+      }.labelStyle(.iconOnly)
+        .help("Previous period with saved samples")
+        .disabled(model.chart.earlierEnd == nil)
+      Button(action: model.nextPage) {
+        Label("Next period", systemImage: "chevron.right")
+      }.labelStyle(.iconOnly)
+        .help("Next period with saved samples")
+        .disabled(model.pageEnds.isEmpty)
+      if let through = model.chart.through {
+        let first = Date(timeIntervalSince1970: Double(through - model.chart.hours * 3600 + 1))
+        let last = Date(timeIntervalSince1970: Double(through))
+        Text("\(first.formatted(date: .abbreviated, time: .shortened)) – \(last.formatted(date: .abbreviated, time: .shortened))")
+          .monospacedDigit()
+      } else {
+        Text("Latest period")
+      }
+      Spacer()
+      Button("Back to now", action: model.goToLatest)
+        .disabled(model.pageEnds.isEmpty)
+    }
+    .disabled(model.pending)
+    .controlSize(.small)
+  }
+
   private var header: some View {
     HStack {
       Text("This Mac").font(.largeTitle.bold())
@@ -635,7 +726,7 @@ private struct DashboardView: View {
       .labelsHidden().pickerStyle(.segmented).frame(width: 292)
       .onChange(of: model.hours) { _, _ in
         model.saveRange()
-        model.load()
+        model.goToLatest()
       }
       .disabled(model.pending)
       Button {
@@ -852,6 +943,7 @@ private struct TrendView: View {
   let maximum: Double
   let mean: Double
   let end: Double
+  let historical: Bool
   @StateObject private var cursor = Cursor()
   private var tint: Color { Color(nsColor: metric.color) }
   let readingCount: String
@@ -867,7 +959,8 @@ private struct TrendView: View {
     maximum = series.maximum
     mean = series.mean
     readingCount = series.count == 1 ? "1 reading" : "\(series.count.formatted()) readings"
-    end = max(Date.now.timeIntervalSince1970, data.last?.time ?? 0)
+    historical = chart.through != nil
+    end = chart.through.map(Double.init) ?? max(Date.now.timeIntervalSince1970, data.last?.time ?? 0)
   }
 
   // Use one description for hover, keyboard inspection and VoiceOver.
@@ -909,10 +1002,9 @@ private struct TrendView: View {
       if data.isEmpty {
         VStack(spacing: 8) {
           Image(systemName: metric.symbol).font(.title2).foregroundStyle(tint)
-          Text("No readings yet").font(.headline)
-          Text(
-            "This chart fills as your Mac reports this measurement. Some sensors aren’t available on every Mac."
-          )
+          Text(historical ? "No readings in this period" : "No readings yet").font(.headline)
+          Text(historical ? "Try another period or choose a different measurement."
+            : "This chart fills as your Mac reports this measurement. Some sensors aren’t available on every Mac.")
           .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 350)
         }.frame(maxWidth: .infinity, minHeight: 176)
       } else {
@@ -991,6 +1083,7 @@ private struct TrendView: View {
           return .handled
         }
         .accessibilityLabel("History of \(metric.historyTitle), \(readingCount).")
+        .accessibilityHint("Use the arrow keys to inspect readings. Escape clears the selection.")
         .accessibilityValue((selected ?? data.last).map(describe) ?? "No readings")
         VStack(alignment: .trailing) {
           Text(metric.display(high))
@@ -1011,7 +1104,8 @@ private struct TrendView: View {
             : "\(readingCount) · \(minutes)-min averages · Gaps are empty intervals")
         }
         Spacer()
-        Text("Now")
+        Text(historical ? Date(timeIntervalSince1970: end).formatted(
+          date: hours >= 24 ? .abbreviated : .omitted, time: .shortened) : "Now")
       }.font(.caption).monospacedDigit().foregroundStyle(.secondary)
     }
   }

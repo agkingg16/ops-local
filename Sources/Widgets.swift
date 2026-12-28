@@ -40,12 +40,21 @@ enum Widget: Int, CaseIterable {
     switch self {
     case .ram: return ("ramCapacity", "Percent in use", "GiB in use")
     case .ssd: return ("ssdCapacity", "Percent used", "Available space")
+    case .temperature: return ("fahrenheit", "Celsius", "Fahrenheit")
     case .network: return ("sent", "Receive rate", "Send rate")
     default: return nil
     }
   }
 
   func menuReading(_ data: Fields, alternate: Bool) -> MenuReading {
+    if alternate && self == .temperature {
+      guard let celsius = number(data, route) else {
+        return MenuReading(label: "CPU °F", value: "—", spoken: "CPU temperature unavailable")
+      }
+      let degrees = String(format: "%.0f", celsius * 1.8 + 32)
+      return MenuReading(label: "CPU °F", value: degrees + "°",
+        spoken: "CPU " + degrees + " degrees Fahrenheit")
+    }
     if alternate && self == .network {
       let value = mini(data, overrideKey: "upload")
       return MenuReading(label: "↑ Net", value: value,
@@ -126,7 +135,7 @@ enum Widget: Int, CaseIterable {
       )
     case .ram:
       return (
-        value("ram", capacity), "Excludes reclaimable cache",
+        value("ram", capacity), "Memory pressure · " + ((data["pressure"] as? LivePressure)?.label ?? "Unavailable"),
         [
           ("Physical memory", value("total", capacity)), ("Wired", value("wired", capacity)),
           ("Compressed", value("compressed", capacity)), ("Swap in use", value("swap", "%.0f MiB")),

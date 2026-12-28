@@ -14,9 +14,8 @@ paths or transcripts. The helper does not make network requests.
 Put Ops Local in a stable location. Open **Status line…** under Claude Code or
 **Claude Code setup…** in Ask AI and copy the setting for that installation and
 profile. Merge it into the existing JSON object in `~/.claude/settings.json`.
-Preserve any other settings. For the default profile in Applications, it looks
-like this:
-If you use a custom status line already, see the next section first.
+Preserve existing settings. Read the next section first if you already use a
+custom status line. This example uses the default profile in Applications.
 
 ```json
 {

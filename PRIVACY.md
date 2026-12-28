@@ -18,9 +18,10 @@ The app stores its files under `~/Library/Application Support/Ops Local/`.
   0.2.0, readings remain until you explicitly clear history. Chart ranges
   limit what you see without deleting older samples.
 - `widgets.json` saves menu bar selections. `menu-display.json` stores
-  icon mode, unit choices and the network direction.
+  icon mode, unit choices and the network direction. Live memory pressure
+  appears in the RAM meter and is not saved in the history database.
 - `history-range.json` stores the last selected chart period.
-- `questions.json` contains the names and text of questions you explicitly
+- `questions.json` contains names, text and pin status for questions you explicitly
   save under Ask AI → Shortcuts. It excludes answers and automatically
   attached readings. Avoid saving secrets. Remove individual entries in
   Shortcuts. Clearing hardware history leaves your saved questions intact.

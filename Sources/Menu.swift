@@ -72,7 +72,11 @@ final class MeterSelection: ObservableObject {
   }
 
   func reading(_ widget: Widget, _ samples: Fields) -> MenuReading {
-    widget.menuReading(samples, alternate: alternate(widget))
+    let current = widget.menuReading(samples, alternate: alternate(widget))
+    guard widget == .ram else { return current }
+    let pressure = (samples["pressure"] as? LivePressure)?.label ?? "Unavailable"
+    return MenuReading(label: current.label, value: current.value,
+      spoken: current.spoken + " · Memory pressure " + pressure)
   }
 
   func compactLabel(_ samples: Fields) -> String {
@@ -114,6 +118,11 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
   private let footer = NSTextField(labelWithString: "")
   private var keyboard: Any?
   private var clock: Timer?
+  private var expiration: Timer?
+  private static func current(_ row: Fields, at now: TimeInterval) -> Bool {
+    guard let stamp = number(row, "at"), stamp > 0 else { return false }
+    return (0..<10).contains(now - stamp)
+  }
   private var anchor: Widget?
   private let formatter: DateFormatter = {
     let f = DateFormatter()
@@ -259,7 +268,7 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
       return
     }
     let time = Date(timeIntervalSince1970: stamp)
-    let stale = Date().timeIntervalSince(time) > 10
+    let stale = !Self.current(samples, at: Date().timeIntervalSince1970)
     freshness.stringValue = (stale ? "Delayed · " : "Updated ") + formatter.string(from: time)
     freshness.textColor = stale ? .systemOrange : .secondaryLabelColor
   }
@@ -320,8 +329,11 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     refreshItems()
   }
   private func refreshItems() {
+    let current = Self.current(samples, at: Date().timeIntervalSince1970)
+    let data = current ? samples : [:]
+    let state = samples.isEmpty ? "Waiting for data" : "Readings delayed"
     if let button = compactItem?.button {
-      let label = meters.compactLabel(samples)
+      let label = current ? meters.compactLabel(data) : "Ops Local · " + state
       if button.toolTip != label {
         button.toolTip = label
         button.setAccessibilityLabel(label)
@@ -329,8 +341,8 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
       return
     }
     for (widget, item) in items {
-      let reading = meters.reading(widget, samples)
-      let description = "Ops Local · " + reading.spoken
+      let reading = meters.reading(widget, data)
+      let description = "Ops Local · " + (current ? reading.spoken : widget.title + " · " + state)
       guard let button = item.button, button.toolTip != description else { continue }
       button.image = miniImage(widget, reading.value, label: reading.label)
       button.toolTip = description
@@ -340,7 +352,21 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
   }
   private func update(_ row: Fields) {
     samples = row
-    MainActor.assumeIsolated { AIWindow.update(cpu: number(row, "cpu"), ram: number(row, "ram")) }
+    expiration?.invalidate()
+    let now = Date().timeIntervalSince1970
+    let current = Self.current(row, at: now)
+    if current, let stamp = number(row, "at") {
+      // Invalidate old readings even when the sampler stops delivering updates.
+      let timer = Timer(fire: Date(timeIntervalSince1970: stamp + 10), interval: 0, repeats: false) { [weak self] _ in
+        self?.refreshItems()
+        self?.showAge()
+      }
+      expiration = timer
+      RunLoop.main.add(timer, forMode: .common)
+    }
+    MainActor.assumeIsolated {
+      AIWindow.update(cpu: current ? number(row, "cpu") : nil, ram: current ? number(row, "ram") : nil)
+    }
     refreshItems()
     if popover.isShown { refreshPanel() }
   }
@@ -483,7 +509,12 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
   #if OPS_TEST
     func testLayout() {
       buildPanel()
+      precondition(!Self.current([:], at: 100))
+      precondition(!Self.current(["at": 101], at: 100))
+      precondition(Self.current(["at": 91], at: 100))
+      precondition(!Self.current(["at": 90], at: 100))
       let test: Fields = [
+        "at": Int(Date().timeIntervalSince1970),
         "cpu": 34.2, "ram": 32.0, "ram_pct": 50.0, "disk_used": 75.0, "free": 512.0,
         "battery": 100, "plugged": true, "charging": false, "battery_health_pct": 97.2,
         "battery_cycle_count": 30,
@@ -493,7 +524,7 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
       ]
       update(test)
       let choices = readingChoices()
-      precondition(choices.items.filter { $0.state == .on }.count == 3)
+      precondition(choices.items.filter { $0.state == .on }.count == 4)
       for widget in Widget.allCases {
         tabs.selectedSegment = widget.rawValue
         refreshPanel()

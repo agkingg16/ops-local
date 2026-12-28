@@ -138,7 +138,29 @@ private func ticks() -> [UInt32]? {
   guard success == KERN_SUCCESS else { return nil }
   return [info.cpu_ticks.0, info.cpu_ticks.1, info.cpu_ticks.2, info.cpu_ticks.3]
 }
+// Use the system pressure flag directly. RAM occupancy alone is ambiguous.
+enum LivePressure: Int32 {
+  case normal = 1, warning = 2, critical = 4
+
+  var label: String {
+    switch self {
+    case .normal: return "Normal"
+    case .warning: return "Warning"
+    case .critical: return "Critical"
+    }
+  }
+
+  static func read() -> LivePressure? {
+    var flag: Int32 = 0
+    var bytes = MemoryLayout<Int32>.size
+    guard sysctlbyname("kern.memorystatus_vm_pressure_level", &flag, &bytes, nil, 0) == 0,
+      bytes == MemoryLayout<Int32>.size else { return nil }
+    return LivePressure(rawValue: flag)
+  }
+}
+
 private func memory(_ row: inout Fields) {
+  row["pressure"] = LivePressure.read()
   var vm = vm_statistics64()
   var count = mach_msg_type_number_t(MemoryLayout.size(ofValue: vm) / MemoryLayout<integer_t>.size)
   let host = mach_host_self()

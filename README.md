@@ -2,11 +2,11 @@
 
 Watch CPU, memory, storage, graphics, network and battery from your Mac’s menu bar. Choose the meters you want and inspect their history locally. Hardware monitoring works offline without a login.
 
-**[Download Ops Local for Mac](https://github.com/agkingg16/ops-local/releases/latest)** · Apple silicon · macOS 14 or newer · [MIT](LICENSE)
+**[Download Ops Local for Mac](https://github.com/agkingg16/ops-local/releases/download/v0.6.0/Ops-Local-0.6.0-arm64.zip)** · Apple silicon · macOS 14 or newer · [MIT](LICENSE)
 
 ## Install the Mac app
 
-1. In **Assets**, download the **arm64.zip** app for the latest release.
+1. Download **Ops-Local-0.6.0-arm64.zip** above, or find it in [Releases](https://github.com/agkingg16/ops-local/releases).
 2. Unzip it. Quit any earlier copy and move **Ops Local.app** into **Applications** before opening it. For a user-only installation, use `~/Applications`.
 3. Open the app and choose your meters in **Quick Start**. Click a meter in the menu bar to return to the dashboard. There is no permanent Dock icon.
 
@@ -63,21 +63,34 @@ For a quieter menu bar, choose **Icon only** in Quick Start or the meter’s
 right-click menu. Hover over the icon to read the selected meters. Under
 **Meter readings**, switch memory between percent and GiB, SSD between
 percent used and space available, and network between receive and send rates.
+The menu bar can show CPU temperature in Celsius or Fahrenheit. Charts and
+sensor details keep their original Celsius scale.
+
+Hover over the RAM meter or open its details for the current macOS memory
+pressure level. A high percentage of RAM in use can coexist with normal
+pressure. If macOS supplies no recognized pressure level, the meter shows
+it as unavailable.
 
 The dashboard remembers the last history range for each profile. The 7-day
 and 30-day charts use 10-minute and 30-minute averages respectively. The
 summary uses individual readings, so a short peak can exceed the highest
 plotted average. Empty intervals indicate missing samples.
 
+Use the arrows above the graph to visit earlier or later periods with saved
+readings. The dates stay fixed as new samples arrive. Choose **Back to now**
+to resume following the latest readings.
+
 In **Ask AI → Shortcuts**, try an example or write your own question in the
 editor and open Shortcuts to name and save it. You can keep 20 questions per
-profile. **Use** fills the editor. Review the preview before choosing Send.
+profile. Pin up to four favorites to the top, or use the pencil to edit a
+name or question without changing your current draft. **Use** fills the
+editor. Review the preview before choosing Send.
 Saved questions exclude answers and attached CPU and RAM readings.
 
 Hardware monitoring works without signing in. The first CPU reading needs
 two samples. A dash means no reading is available. For example, a desktop
-Mac usually has no battery and some laptops have no fan. The dashboard
-flags delayed samples after three minutes.
+Mac usually has no battery and some laptops have no fan. Menu bar values clear after ten seconds without a fresh live sample.
+The dashboard flags delayed saved samples after three minutes.
 
 Choose **Show AI options** if you want to connect your own tools. When
 Codex or Antigravity is missing, **Setup…** opens the
