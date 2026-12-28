@@ -2,6 +2,13 @@ import Darwin
 import Foundation
 
 enum StorageProfile {
+  // Picker children must reopen the same support root AND selected folder.
+  // Compare a generated value only. Never use environment input as a path.
+  static let handoffKey = "OPS_LOCAL_PROFILE_IDENTITY"
+  static func handoff(root: stat, target: stat) -> String {
+    "\(root.st_dev):\(root.st_ino):\(target.st_dev):\(target.st_ino)"
+  }
+
   static func name(arguments: [String]) throws -> String? {
     guard arguments.contains(where: { $0 == "--profile" || $0.hasPrefix("--profile=") }) else {
       return nil
@@ -46,6 +53,7 @@ let profileName = try? StorageProfile.name(arguments: Array(CommandLine.argument
 struct PinnedProfile {
   let root: URL
   let directory: URL
+  let handoff: String
   private let handles: [FileHandle]
 
   private static let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC
@@ -55,7 +63,13 @@ struct PinnedProfile {
     }
   }
 
-  init(root location: URL, name: String?, createSupport: Bool = false) throws {
+  private struct SelectionChanged: LocalizedError {
+    var errorDescription: String? {
+      "The selected profile folder changed. Refresh the profile list and choose it again."
+    }
+  }
+
+  init(root location: URL, name: String?, createSupport: Bool = false, expected: String? = nil) throws {
     if let name, (try? StorageProfile.name(arguments: ["--profile", name])) != name {
       throw CocoaError(.fileWriteInvalidFileName)
     }
@@ -68,7 +82,7 @@ struct PinnedProfile {
     var pinned = [URL]()
     if createSupport {
       for component in ["Library", "Application Support"] {
-        guard mkdirat(parent, component, 0o700) == 0 || errno == EEXIST
+        guard expected != nil || mkdirat(parent, component, 0o700) == 0 || errno == EEXIST
         else { throw CocoaError(.fileWriteNoPermission) }
         let fd = openat(parent, component, Self.flags)
         guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
@@ -79,9 +93,10 @@ struct PinnedProfile {
       }
     }
     let parts = [location.lastPathComponent] + (name.map { ["Profiles", $0] } ?? [])
+    var rootInfo = stat(), targetInfo = stat()
     for (index, component) in parts.enumerated() {
       guard !component.isEmpty, component != ".", component != "..", !component.contains("/"),
-        mkdirat(parent, component, 0o700) == 0 || errno == EEXIST
+        expected != nil || mkdirat(parent, component, 0o700) == 0 || errno == EEXIST
       else { throw CocoaError(.fileWriteNoPermission) }
       let fd = openat(parent, component, Self.flags)
       guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
@@ -89,7 +104,11 @@ struct PinnedProfile {
       var info = stat()
       guard fstat(fd, &info) == 0, info.st_uid == geteuid(),
         info.st_flags & UInt32(SF_DATALESS) == 0 else { throw CocoaError(.fileWriteNoPermission) }
-      if index == parts.count - 1 {
+      if index == 0 { rootInfo = info }
+      targetInfo = info
+      // Handoffs are strictly open-only. Never repair a changed mode,
+      // create a missing profile or modify a replacement before checking it.
+      if expected == nil && index == parts.count - 1 {
         guard fchmod(fd, 0o700) == 0 else { throw CocoaError(.fileWriteNoPermission) }
       } else if info.st_mode & 0o077 != 0 {
         throw CocoaError(.fileWriteNoPermission)
@@ -104,6 +123,8 @@ struct PinnedProfile {
       pinned.append(URL(fileURLWithPath: path, isDirectory: true))
       parent = fd
     }
+    handoff = StorageProfile.handoff(root: rootInfo, target: targetInfo)
+    if let expected, handoff != expected { throw SelectionChanged() }
     handles = opened
     root = pinned[0]
     directory = pinned[parts.count - 1]
@@ -126,7 +147,8 @@ private let activeStorage = Result {
   defer { free(physical) }
   let base = URL(fileURLWithPath: String(cString: physical), isDirectory: true)
   return try PinnedProfile(root: base.appendingPathComponent(folder, isDirectory: true),
-    name: name, createSupport: support)
+    name: name, createSupport: support,
+    expected: ProcessInfo.processInfo.environment[StorageProfile.handoffKey])
 }
 
 // Some models initialize before main's throwing startup check. A non-directory

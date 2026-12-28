@@ -20,6 +20,7 @@ private struct ProfileDirectory {
   struct Entry: Identifiable {
     let name: String?
     let busy: Bool
+    let handoff: String
     var id: String { name ?? "" }
     var label: String { name == "default" ? "default (named profile)" : name ?? "Default profile" }
     var arguments: [String] { name.map { ["--profile", $0] } ?? [] }
@@ -47,10 +48,13 @@ private struct ProfileDirectory {
 
   // A probe never creates or writes a lock. The new app must still acquire
   // its own exclusive holdProfileLock, even after a successful preflight.
-  private func inspect(_ fd: Int32, name: String?) throws -> Entry {
+  private func inspect(_ fd: Int32, root base: Int32, name: String?) throws -> Entry {
+    var rootInfo = stat(), targetInfo = stat()
+    guard fstat(base, &rootInfo) == 0, fstat(fd, &targetInfo) == 0 else { throw ProfileIssue.unsafe }
+    let handoff = StorageProfile.handoff(root: rootInfo, target: targetInfo)
     var info = stat()
     guard fstatat(fd, "profile.lock", &info, AT_SYMLINK_NOFOLLOW) == 0 else {
-      if errno == ENOENT { return Entry(name: name, busy: false) }
+      if errno == ENOENT { return Entry(name: name, busy: false, handoff: handoff) }
       throw ProfileIssue.unsafe
     }
     guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
@@ -62,14 +66,14 @@ private struct ProfileDirectory {
     guard fstat(lock, &current) == 0, current.st_ino == info.st_ino, current.st_dev == info.st_dev,
       current.st_nlink == 1, current.st_uid == geteuid(), current.st_mode & 0o077 == 0
     else { throw ProfileIssue.unsafe }
-    if flock(lock, LOCK_EX | LOCK_NB) == 0 { return Entry(name: name, busy: false) }
+    if flock(lock, LOCK_EX | LOCK_NB) == 0 { return Entry(name: name, busy: false, handoff: handoff) }
     guard errno == EWOULDBLOCK else { throw ProfileIssue.unsafe }
-    return Entry(name: name, busy: true)
+    return Entry(name: name, busy: true, handoff: handoff)
   }
 
   func list() throws -> (entries: [Entry], partial: Bool) {
     try directory(AT_FDCWD, root.path) { base in
-      var entries = [try inspect(base, name: nil)]
+      var entries = [try inspect(base, root: base, name: nil)]
       var info = stat()
       if fstatat(base, "Profiles", &info, AT_SYMLINK_NOFOLLOW) != 0 {
         guard errno == ENOENT else { throw ProfileIssue.unsafe }
@@ -94,7 +98,7 @@ private struct ProfileDirectory {
           }
           if raw?.hasPrefix(".") == true { continue }
           guard let raw, (try? Self.canonical(raw)) == raw,
-            let safe = try? directory(parent, raw, { try inspect($0, name: raw) })
+            let safe = try? directory(parent, raw, { try inspect($0, root: base, name: raw) })
           else { partial = true; continue }
           entries.append(safe)
         }
@@ -107,7 +111,7 @@ private struct ProfileDirectory {
     try directory(AT_FDCWD, root.path) { base in
       guard let name else {
         guard !create else { throw ProfileIssue.name }
-        return try inspect(base, name: nil)
+        return try inspect(base, root: base, name: nil)
       }
       let id = try Self.canonical(name)
       if create, mkdirat(base, "Profiles", 0o700) != 0, errno != EEXIST { throw ProfileIssue.unsafe }
@@ -115,7 +119,7 @@ private struct ProfileDirectory {
         if create && mkdirat(parent, id, 0o700) != 0 {
           throw errno == EEXIST ? ProfileIssue.existing : ProfileIssue.unsafe
         }
-        return try directory(parent, id) { try inspect($0, name: id) }
+        return try directory(parent, id) { try inspect($0, root: base, name: id) }
       }
     }
   }
@@ -177,6 +181,8 @@ private struct ProfileDirectory {
     guard opening == nil else { return }
     do {
       let target = try directory.prepare(name: name, create: create)
+      if !create, let shown = entries.first(where: { $0.name == target.name }),
+        shown.handoff != target.handoff { throw ProfileIssue.unsafe }
       if create { draft = "" }
       if target.name == current {
         window?.close()
@@ -203,6 +209,7 @@ private struct ProfileDirectory {
       child.arguments = target.arguments
       var environment = ProcessInfo.processInfo.environment
       environment["OPS_LOCAL_OPEN_HOME"] = "1"
+      environment[StorageProfile.handoffKey] = target.handoff
       child.environment = environment
       child.standardInput = FileHandle.nullDevice
       child.standardOutput = FileHandle.nullDevice
@@ -214,7 +221,7 @@ private struct ProfileDirectory {
           if self.opening == target.id { self.opening = nil }
           self.reload()
           if finished.terminationStatus != 0 {
-            self.issue = self.entries.contains(where: { $0.id == target.id && $0.busy })
+            self.issue = self.entries.contains(where: { $0.id == target.id && $0.handoff == target.handoff && $0.busy })
               ? ProfileIssue.busy.localizedDescription : ProfileIssue.launch.localizedDescription
           }
         }
@@ -226,12 +233,13 @@ private struct ProfileDirectory {
         for _ in 0..<20 {
           try? await Task.sleep(for: .milliseconds(250))
           guard let self, self.children[target.id] === child, self.opening == target.id else { return }
-          if (try? self.directory.prepare(name: target.name, create: false))?.busy == true { break }
+          if let entry = try? self.directory.prepare(name: target.name, create: false),
+            entry.handoff == target.handoff, entry.busy { break }
         }
         guard let self, self.children[target.id] === child, self.opening == target.id else { return }
         self.opening = nil
         self.reload()
-        if !self.entries.contains(where: { $0.id == target.id && $0.busy }) {
+        if !self.entries.contains(where: { $0.id == target.id && $0.handoff == target.handoff && $0.busy }) {
           self.issue = "Still waiting for confirmation. Refresh to check whether the profile opened."
         }
       }
@@ -323,6 +331,8 @@ extension ProfilePicker {
       precondition(picker.issue.isEmpty && picker.entries.count == 1 && picker.entries.first?.arguments == [])
       let store = picker.directory
       let named = try store.prepare(name: "Studio-01_A", create: true)
+      let opened = try PinnedProfile(root: root, name: named.name, expected: named.handoff)
+      precondition(opened.handoff == named.handoff)
       precondition(named.arguments == ["--profile", "studio-01_a"] && !named.busy)
       precondition((try? store.prepare(name: "STUDIO-01_A", create: true)) == nil)
       for name in ["", "x y", ".hidden", "-option", "a/b", "a\nb", "ab\0", "../x",

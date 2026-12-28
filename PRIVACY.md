@@ -51,12 +51,16 @@ window placement and the optional login item.
 
 ## Home and local activity readers
 
-The following controls describe the 0.10.0 local preview. Closing a window
+The following controls describe the 0.10.1 local preview. Closing a window
 leaves enabled readers running. Quit each profile separately to stop its
 readers. A named profile has its own files under `Profiles/<name>/` inside
 the support folder. Profiles share the current macOS user’s permissions,
 installed tools and provider logins. Opening several profiles can repeat
-checks against the same account.
+checks against the same account. When you open a profile from the picker,
+the new copy checks the device and inode of both the support folder and
+the selected profile against the picker’s selection. If a folder disappears
+or its identity changes during launch, that copy stops before loading
+settings or starting collectors.
 
 Home combines current limits, session summaries, local Git counts, mean CPU,
 sampled app time and workflow counts. Search text filters visible summaries
@@ -67,6 +71,7 @@ Hiding a widget leaves its source permissions and saved data in place.
 | --- | --- | --- |
 | `collection.json` | Limit check switches, intervals, approved CLI paths and selection mode | Turn off each source in **Automatic checks…**. Disabling a CLI check clears its approval there. **Use automatic** separately forgets the explicit selection in `tools.json`. |
 | `usage-claude.json`, `usage-codex.json`, `usage-antigravity.json` | Absolute session folder path, device and inode, enabled state, interval and model names with any manually entered rates | Pause to clear in-memory results. **Forget…** also removes the folder selection and rates. |
+| `gemini-sessions.json` | Gemini CLI folder path, device and inode, and collection switch | Turn off **Collect while open** to clear in-memory results. **Forget folder** removes the selection. |
 | `app-activity.json` | Selected bundle IDs, sampling choices and estimated seconds per hour | **Pause** retains totals. Remove an app to clear its rows or **Reset activity…** to clear all selected apps and totals. |
 | `workflow-results.json` | Folder path, device and inode, enabled state and cadence | **Pause** clears the view. **Clear** removes the selection and schedule. The source files stay in place. |
 
@@ -81,11 +86,20 @@ private information. Session scans never upload these files or persist a
 transcript index. Leaving files in a selected folder makes them eligible for
 a later scan. Forgetting a source does not delete original transcripts.
 
+The separate **Gemini CLI sessions…** reader opens `session-*.json` and
+`session-*.jsonl` in each project’s `chats` folder under the selected
+directory. These files can contain private messages. The reader uses
+session and message identifiers to combine updates and holds timestamps,
+model labels and token counts in memory for summaries covering up to 30 days.
+It makes no provider requests and leaves the original files in place.
+
 App activity checks the foreground application and a scalar idle duration.
 Only selected bundle IDs contribute. It stores neither input events nor
 window titles. It prunes hourly rows older than 30 days when loading,
 configuring or sampling. While paused or quit, files may remain until the
-next pruning pass. Samples can miss short visits and idle transitions.
+next pruning pass. If the clock moves back, future hourly totals remain
+stored and stay out of summaries until their hour arrives. Samples can
+miss short visits and idle transitions.
 
 Workflow checks inspect one folder’s immediate entries for
 `*.ops-result.json` files. Run IDs, result categories, outcomes and finish
@@ -124,7 +138,10 @@ and result objects. The originating tools control source-file retention.
   apps and workflow outcomes. App and workflow summaries refresh when those
   sources change. Timeline keeps no separate log.
 - Git starts with no folders selected. `git-projects.json` stores absolute
-  paths, which can contain your username. Ops Local asks local Git for
+  paths, which can contain your username, and the device and inode of each
+  selected repository root and its `.git` directory. Older path-only entries
+  and changed directory identities require confirmation in **Git activity**
+  before Git can read commits there. Ops Local asks local Git for
   commit timestamps and counts them in memory. No commit subjects, authors,
   file diffs or repository credentials are stored. Opening Timeline, Git activity or Home with its Git
   widget visible can read these folders. Reports only do so with Git totals enabled.
@@ -133,9 +150,27 @@ and result objects. The originating tools control source-file retention.
   It excludes folder names and account identifiers. Reports are off by
   default, stay on your Mac and are never emailed. Previews are temporary.
   App time and workflow results in **Open in Timeline** come from the
-  current sources and are excluded from the saved report.
+  current sources and are excluded from the saved report. Hardware comparisons
+  use adjacent saved snapshots. Unsaved previews read both periods from
+  local hardware history. Neither comparison reads a second period of Git data.
   Saved snapshots survive forgetting a repository and clearing hardware
   history. **Clear reports** removes reports and resets the schedule.
+
+## Hardware history files
+
+**Transfer hardware history…** exports unencrypted JSON Lines with the
+selected time bounds, sample timestamps, numeric hardware readings, a
+summary and a checksum. The file can reveal usage patterns and hardware
+characteristics. It excludes profile names, process names, AI activity,
+Git data and settings. The checksum helps detect damage. It cannot
+authenticate the file’s creator.
+
+Previewing reads the file without adding samples. **Import missing minutes**
+checks the file again and adds eligible minutes to this profile’s hardware
+history. Existing minutes are preserved. Imported readings mix with local
+samples in charts and future reports. There is no per-import undo. Clearing
+history or shortening retention leaves exported files and synced copies
+in place. Delete those separately.
 
 ## Hardware reports
 
@@ -206,21 +241,24 @@ access. Retry before quitting and make sure the warning clears.
 
 | Where the warning appears | Retry control |
 | --- | --- |
-| Automatic checks, Session activity or Software updates | **Retry saving off** |
+| Automatic checks, Session activity, Gemini CLI sessions or Software updates | **Retry saving off** |
 | App activity or Workflow results | **Retry saving paused settings** |
 | Git activity | **Retry saving removal** |
 | Reports | **Retry saving** |
+| Quota history | **Retry clearing saved peaks** |
 
-App activity and workflow results also retry pending stops during normal
-quit. A forced quit can skip that retry. Turning off a check cannot recall
-a request already delivered to a provider.
+On normal quit, Ops Local retries pending stops and removals. If any
+remain unsaved, a warning names the profile and sources. Choose **Keep open**
+to fix the problem and retry. **Quit anyway** accepts the risk that previous
+settings will resume. A forced quit can skip both the retry and warning.
+Turning off a check cannot recall a request already delivered to a provider.
 
 ## Clearing data
 
 Use **Clear history** in the dashboard to delete hardware samples. Collection
 continues while the app runs. Quota peaks, app activity, saved prompts and
-reports have separate controls. For quota history, use **Retry clearing
-saved peaks** if removal fails.
+reports have separate controls. Turning off quota history stops new recording
+immediately. If existing peaks remain, use **Retry clearing saved peaks**.
 
 To remove one named profile, disconnect any Claude Code status line pointing
 to it, quit that copy and remove only its folder under `Profiles/`. To remove
@@ -228,5 +266,6 @@ all profiles, first disconnect the helper and turn off **Open at Login**.
 Quit every copy and remove `~/Library/Application Support/Ops Local/`.
 That folder includes the default profile and all named profiles. Remove the
 app bundle and revoke any Accessibility permission separately. Original
-transcripts, Git folders, workflow results, exported layouts and reports, provider records,
-clipboard contents and backups are outside these controls.
+transcripts, Git folders, workflow results, exported layouts, history files,
+exported reports, provider records, clipboard contents and backups are
+outside these controls.

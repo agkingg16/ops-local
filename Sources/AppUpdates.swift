@@ -432,3 +432,10 @@ private struct UpdatePanel: View {
     }.padding(22).frame(width: 510, height: 420)
   }
 }
+
+extension AppUpdates {
+  @MainActor static func retryPendingOptOut() -> Bool {
+    if shared.unsavedStop { shared.configure(false) }
+    return shared.unsavedStop
+  }
+}

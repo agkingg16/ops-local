@@ -35,10 +35,16 @@ private struct ActivityHistory: Codable, Equatable {
   }
 
   mutating func prune(now: Date) {
+    // A clock rollback can make valid saved hours appear to be in the
+    // future. Keep those buckets until normal expiry or explicit removal.
     let cutoff = now.timeIntervalSince1970 - Double(Self.lifetime)
     for key in seconds.keys {
-      seconds[key] = seconds[key]?.filter { Double($0.key) >= cutoff && Double($0.key) <= now.timeIntervalSince1970 }
+      seconds[key] = seconds[key]?.filter { Double($0.key) >= cutoff }
     }
+  }
+
+  var latestBucket: Date? {
+    seconds.values.compactMap { $0.keys.max() }.max().map { Date(timeIntervalSince1970: Double($0)) }
   }
 
   func totals(from: Date, to: Date) -> [String: Int] {
@@ -122,11 +128,14 @@ private struct ActivitySampler {
   @Published private(set) var needsRetry = false
   @Published private(set) var unreadable = false
   @Published private(set) var checked: Date?
+  @Published private(set) var clockHold = false
+  private var latestBucket: Date?
   private var counted = false
   private let file: URL
   private var sampler = ActivitySampler()
   private var timer: Timer?
   private var dirty = false
+  fileprivate private(set) var preparingQuit = false
   private var generation = 0
   private var lastWrite = Date.distantPast
   private var blocks = Set<Notification.Name>()
@@ -142,6 +151,8 @@ private struct ActivitySampler {
       history = try ActivityHistory.load(file)
       let original = history
       history.prune(now: Date())
+      latestBucket = history.latestBucket
+      clockHold = history.enabled && (latestBucket ?? .distantPast) > Date()
       if history != original { save(history) }
       observe()
     } catch {
@@ -154,6 +165,7 @@ private struct ActivitySampler {
     if needsRetry { return "Paused · retry saving settings" }
     if unreadable { return "Settings unreadable · off" }
     guard history.enabled else { return history.seconds.isEmpty ? "Off" : "Paused" }
+    if clockHold { return "Suspended · check Mac date" }
     guard blocks.isEmpty else { return "Suspended" }
     guard let checked else { return "Waiting for first check" }
     guard (0...Double(history.interval) * 1.3).contains(now.timeIntervalSince(checked))
@@ -173,6 +185,8 @@ private struct ActivitySampler {
 
   private func save(_ next: ActivityHistory) {
     defer { NotificationCenter.default.post(name: Notification.Name("opsLocalActivityChanged"), object: nil) }
+    latestBucket = next.latestBucket
+    clockHold = next.enabled && (latestBucket ?? .distantPast) > Date()
     do {
       try next.write(file)
       needsRetry = false
@@ -185,6 +199,7 @@ private struct ActivitySampler {
       // Forget in-memory rows immediately, even if disk persistence fails.
       history = next
       history.enabled = false
+      clockHold = false
       needsRetry = true
       dirty = false
       stop()
@@ -264,6 +279,40 @@ private struct ActivitySampler {
     #endif
   }
 
+  // Scan the buckets only on a backwards jump or a save, never on each tick.
+  fileprivate func clockAllowsSample(at now: Date) -> Bool {
+    if let checked, now < checked {
+      latestBucket = history.latestBucket
+      self.checked = nil
+      sampler.reset()
+    }
+    if let latestBucket, now < latestBucket {
+      if !clockHold { clockHold = true }
+      sampler.reset()
+      return false
+    }
+    if clockHold { clockHold = false }
+    return true
+  }
+
+  // Common-mode timers can fire during modal quit alerts. Keep workspace
+  // transitions registered, but never count time across the prompt.
+  func prepareToQuit() {
+    preparingQuit = true
+    sampler.reset()
+    if dirty { save(history) }
+    retryPaused()
+  }
+
+  func cancelQuit() {
+    preparingQuit = false
+    sampler.reset()
+  }
+
+  #if OPS_TEST
+  func markDirtyForTest() { dirty = true }
+  #endif
+
   @objc fileprivate func terminating(_ notification: Notification) {
     if dirty { save(history) }
     retryPaused()
@@ -287,8 +336,9 @@ private struct ActivitySampler {
   }
 
   private func sample() {
-    guard history.enabled, blocks.isEmpty else { sampler.reset(); return }
+    guard !preparingQuit, history.enabled, blocks.isEmpty else { sampler.reset(); return }
     let now = Date()
+    guard clockAllowsSample(at: now) else { return }
     var added = false
     if Self.active(CGSessionCopyCurrentDictionary() as? [String: Any]),
        let app = NSWorkspace.shared.frontmostApplication, app.activationPolicy == .regular,
@@ -354,6 +404,10 @@ private struct ActivityPanel: View {
             Text("Last check \(at.formatted(date: .omitted, time: .standard))")
           } else { Text("Waiting for first sample") }
         } else { Text("Sampling off") }
+      }
+      if model.clockHold {
+        Text("Sampling suspended. Check your Mac’s date and time. Sampling resumes when the clock reaches the latest saved hour.")
+          .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
       }
       if !model.warning.isEmpty { Text(model.warning).foregroundStyle(.orange) }
       if model.needsRetry { Button("Retry saving paused settings") { model.retryPaused() } }
@@ -430,7 +484,7 @@ private struct ActivityPanel: View {
   // Hour buckets are assigned by their local start in the half-open range.
   static func summary(from: Date, to: Date) -> (seconds: Int, apps: Int)? {
     guard let model, model.history.enabled else { return nil }
-    let totals = model.history.totals(from: from, to: to)
+    let totals = model.history.totals(from: from, to: min(to, Date()))
     guard !totals.isEmpty else { return nil }
     return (totals.values.reduce(0,+), totals.count)
   }
@@ -521,6 +575,10 @@ private struct ActivityPanel: View {
       let example = ActivityModel(profile: temp)
       model = example
       precondition(healthSummary() == "Waiting for first check")
+      example.markDirtyForTest()
+      precondition(!retryPendingOptOut() && example.preparingQuit)
+      cancelQuit()
+      precondition(!example.preparingQuit && example.history.enabled)
       example.markCheck(at: boundary, counted: false)
       precondition(example.health(at: boundary) == "Last check added no time")
       example.markCheck(at: boundary, counted: true)
@@ -534,6 +592,29 @@ private struct ActivityPanel: View {
       example.configure { $0.seconds[id] = nil }
       let reset = try ActivityHistory.load(file)
       precondition(reset == ActivityHistory() && healthSummary() == "Off")
+      // Simulate a rollback across two saved hours, including launch while
+      // paused, a settings change, recovery and explicit deletion.
+      let future = boundary.addingTimeInterval(7200)
+      var shifted = history
+      shifted.enabled = false
+      shifted.seconds[id]?[Int(future.timeIntervalSince1970)] = 25
+      try shifted.write(file)
+      let rollback = ActivityModel(profile: temp)
+      model = rollback
+      precondition(rollback.history == shifted)
+      rollback.configure { $0.enabled = true }
+      let persisted = try ActivityHistory.load(file)
+      precondition(persisted.seconds == shifted.seconds && rollback.clockHold)
+      precondition(!rollback.clockAllowsSample(at: boundary))
+      precondition(summary(from: future, to: .distantFuture) == nil)
+      precondition(rollback.clockAllowsSample(at: future) && !rollback.clockHold)
+      precondition(rollback.history.totals(from: future, to: future.addingTimeInterval(1))[id] == 25)
+      rollback.markCheck(at: future, counted: false)
+      precondition(!rollback.clockAllowsSample(at: boundary) && rollback.checked == nil)
+      rollback.configure { $0.seconds[id] = nil }
+      let cleared = try ActivityHistory.load(file)
+      precondition(cleared.seconds.isEmpty && !rollback.clockHold)
+      model = example
       let invalid = ActivityHistory(enabled: true, interval: 0)
       try JSONEncoder().encode(invalid).write(to: file, options: .atomic)
       let rejected = ActivityModel(profile: temp)
@@ -541,6 +622,10 @@ private struct ActivityPanel: View {
       precondition(rejected.health(at: boundary).contains("unreadable"))
       try FileManager.default.removeItem(at: file)
       try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+      example.markDirtyForTest()
+      precondition(retryPendingOptOut() && example.preparingQuit)
+      cancelQuit()
+      precondition(!example.preparingQuit && example.needsRetry)
       example.configure { $0.seconds[id] = [:]; $0.enabled = true }
       precondition(!example.history.enabled && !example.warning.isEmpty)
       example.configure { $0 = ActivityHistory() }
@@ -557,4 +642,13 @@ private struct ActivityPanel: View {
     } catch { preconditionFailure("App activity fixture failed.") }
   }
   #endif
+}
+
+extension AppActivity {
+  @MainActor static func retryPendingOptOut() -> Bool {
+    model?.prepareToQuit()
+    return model?.needsRetry == true
+  }
+
+  static func cancelQuit() { model?.cancelQuit() }
 }

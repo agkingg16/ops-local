@@ -65,6 +65,7 @@ import SwiftUI
   let activity: String
   let workflow: String
   let sessions: String
+  let gemini: String
 
   private func row(_ title: String, _ status: String, open: @escaping () -> Void) -> some View {
     HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -83,6 +84,7 @@ import SwiftUI
       row("App activity", activity) { AppActivity.show() }
       row("Workflow results", workflow) { WorkflowResults.show() }
       row("Session activity", sessions) { UsageMetadata.show() }
+      row("Gemini CLI sessions", gemini) { GeminiSessions.show() }
     }
   }
 }
@@ -132,7 +134,7 @@ private struct DiagnosticView: View {
           Divider()
           CollectorOverview(activity: AppActivity.healthSummary(),
                             workflow: WorkflowResults.healthSummary(),
-                            sessions: UsageMetadata.healthSummary())
+                            sessions: UsageMetadata.healthSummary(), gemini: GeminiSessions.healthSummary())
           Divider()
           HStack {
             Text("Automatic limits").font(.headline)
@@ -176,7 +178,7 @@ extension Diagnostics {
   static func check() {
     // At the minimum panel width, a long error must expand the row without clipping.
     func height(_ status: String) -> CGFloat {
-      let overview = CollectorOverview(activity: "Off", workflow: "Enabled", sessions: status)
+      let overview = CollectorOverview(activity: "Off", workflow: "Enabled", sessions: status, gemini: "Off")
       return NSHostingView(rootView: overview.frame(width: 440)).fittingSize.height
     }
     let normal = height("Off")

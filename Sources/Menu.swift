@@ -281,6 +281,7 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
       QuotaDashboard.start()
       BackgroundCollection.shared.start()
       UsageMetadata.start()
+      GeminiSessions.start()
       AppActivity.start()
       WorkflowResults.start()
       ScheduledReports.start()
@@ -343,11 +344,12 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     refreshItems()
   }
   private func refreshItems() {
+    let prefix = profileName.map { "Profile \($0) · " } ?? ""
     let current = Self.current(samples, at: Date().timeIntervalSince1970)
     let data = current ? samples : [:]
     let state = samples.isEmpty ? "Waiting for data" : "Readings delayed"
     if let button = compactItem?.button {
-      let label = current ? meters.compactLabel(data) : "Ops Local · " + state
+      let label = prefix + (current ? meters.compactLabel(data) : "Ops Local · " + state)
       if button.toolTip != label {
         button.toolTip = label
         button.setAccessibilityLabel(label)
@@ -356,7 +358,7 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
     for (widget, item) in items {
       let reading = meters.reading(widget, data)
-      let description = "Ops Local · " + (current ? reading.spoken : widget.title + " · " + state)
+      let description = prefix + "Ops Local · " + (current ? reading.spoken : widget.title + " · " + state)
       guard let button = item.button, button.toolTip != description else { continue }
       button.image = miniImage(widget, reading.value, label: reading.label)
       button.toolTip = description
@@ -421,6 +423,7 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
   @objc private func settings(_ sender: NSButton) {
     let menu = NSMenu()
     menu.autoenablesItems = false
+    menu.addItem(.sectionHeader(title: profileName.map { "Ops Local · Profile \($0)" } ?? "Ops Local · Default profile"))
     let compact = NSMenuItem(title: "Icon only", action: #selector(toggleCompact), keyEquivalent: "")
     compact.state = meters.iconOnly ? .on : .off
     compact.target = self
@@ -445,6 +448,7 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     menu.addItem(open)
     for (name, action) in [("Profiles…", #selector(profileWindow)),
                            ("Dashboard layouts…", #selector(layoutWindow)),
+                           ("Transfer hardware history…", #selector(historyFiles)),
                            ("Timeline…", #selector(timelineWindow)),
                            ("Git activity…", #selector(gitWindow)),
                            ("Reports…", #selector(reportsWindow)),
@@ -455,6 +459,7 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                            ("Pill settings…", #selector(pillWindow)),
                            ("Automatic checks…", #selector(collectionWindow)),
                            ("Session activity…", #selector(sessionWindow)),
+                           ("Gemini CLI sessions…", #selector(geminiSessionsWindow)),
                            ("Conversation archive…", #selector(archiveWindow)),
                            ("App activity…", #selector(appWindow)),
                            ("Workflow results…", #selector(resultsWindow)),
@@ -471,7 +476,7 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
       menu.addItem(login)
     }
     let quit = NSMenuItem(
-      title: "Quit Ops Local", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+      title: profileName.map { "Quit Ops Local · \($0)" } ?? "Quit Ops Local", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
     quit.target = NSApp
     menu.addItem(quit)
     menu.popUp(
@@ -490,10 +495,12 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
   @objc private func pillWindow() { MainActor.assumeIsolated { QuotaDashboard.showPillSettings() } }
   @objc private func collectionWindow() { MainActor.assumeIsolated { BackgroundCollection.shared.show() } }
   @objc private func resultsWindow() { MainActor.assumeIsolated { WorkflowResults.show() } }
+  @objc private func historyFiles() { MainActor.assumeIsolated { HistoryTransfer.show() } }
   @objc private func layoutWindow() { MainActor.assumeIsolated { LayoutTransfer.show() } }
   @objc private func profileWindow() { MainActor.assumeIsolated { ProfilePicker.show() } }
   @objc private func appWindow() { MainActor.assumeIsolated { AppActivity.show() } }
   @objc private func archiveWindow() { MainActor.assumeIsolated { ConversationArchive.show() } }
+  @objc private func geminiSessionsWindow() { MainActor.assumeIsolated { GeminiSessions.show() } }
   @objc private func sessionWindow() { MainActor.assumeIsolated { UsageMetadata.show() } }
   @objc private func quotaWindow() { MainActor.assumeIsolated { QuotaDashboard.show() } }
   @objc private func updateWindow() { MainActor.assumeIsolated { AppUpdates.shared.show() } }
@@ -553,9 +560,43 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
       alert.runModal()
     }
   }
+  @MainActor static func pendingStops(_ retries: [(String, @MainActor () -> Bool)]) -> [String] {
+    retries.compactMap { label, retry in retry() ? label : nil }
+  }
+
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     MainActor.assumeIsolated {
+      var quitting = false
+      defer {
+        if !quitting {
+          AppActivity.cancelQuit()
+          GitActivity.cancelQuit()
+          ScheduledReports.cancelQuit()
+        }
+      }
+      let pending = Self.pendingStops([
+        ("Automatic checks", BackgroundCollection.retryPendingOptOut),
+        ("Quota history", QuotaDashboard.retryPendingOptOut),
+        ("Session activity", UsageMetadata.retryPendingOptOut),
+        ("Gemini CLI sessions", GeminiSessions.retryPendingOptOut),
+        ("App activity", AppActivity.retryPendingOptOut),
+        ("Workflow results", WorkflowResults.retryPendingOptOut),
+        ("Git folders", GitActivity.retryPendingOptOut),
+        ("Reports", ScheduledReports.retryPendingOptOut),
+        ("Software updates", AppUpdates.retryPendingOptOut)
+      ])
+      if !pending.isEmpty {
+        let alert = NSAlert()
+        alert.messageText = "Some privacy changes couldn’t be saved"
+        let profile = profileName.map { "Profile “\($0)”" } ?? "Default profile"
+        alert.informativeText = profile + " · " + pending.joined(separator: ", ") +
+          ". Previous settings may resume when you reopen this profile. Keep the app open to retry saving."
+        alert.addButton(withTitle: "Keep open")
+        alert.addButton(withTitle: "Quit anyway")
+        guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+      }
       guard ConversationArchive.allowQuit() else { return .terminateCancel }
+      quitting = true
       QuotaProcess.shutdown()
       return .terminateNow
     }

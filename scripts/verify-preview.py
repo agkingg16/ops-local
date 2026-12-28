@@ -35,6 +35,15 @@ class InvalidPreview(Exception):
     pass
 
 
+def preview_version(name):
+    # Keep the installer's canonical decimal format and six-digit upper bound.
+    number = r"(?:0|[1-9][0-9]{0,5})"
+    match = re.fullmatch(rf"Ops-Local-({number}\.{number}\.{number})-arm64-local\.zip", name)
+    if not match:
+        raise InvalidPreview("Expected an Ops Local Apple Silicon preview archive name")
+    return match.group(1)
+
+
 def regular_input(path):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     stream = os.fdopen(fd, "rb")
@@ -172,14 +181,12 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        match = re.fullmatch(r"Ops-Local-([0-9]+\.[0-9]+\.[0-9]+)-arm64-local\.zip", args.archive.name)
-        if not match:
-            raise InvalidPreview("Expected an Ops Local Apple Silicon preview archive name")
+        version = preview_version(args.archive.name)
         with tempfile.TemporaryDirectory(prefix="ops-preview-") as folder:
             work = Path(folder)
             staged = work / "preview.zip"
             copy_verified(args.archive, args.checksum, staged)
-            app = unpack(staged, work, match.group(1))
+            app = unpack(staged, work, version)
             verify_bundle(app)
             verify_local_commands(app, work)
     except InvalidPreview as error:

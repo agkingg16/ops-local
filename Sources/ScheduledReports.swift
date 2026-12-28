@@ -23,6 +23,12 @@ private struct ReportPeriod: Codable, Hashable, Sendable {
     return first + " – " + formatter.string(from: Date(timeIntervalSince1970: Double(end - 1)))
   }
 
+  var previous: Self? {
+    guard let zone = TimeZone(identifier: zone) else { return nil }
+    let prior = Self.last(cycle, at: Date(timeIntervalSince1970: Double(start)), zone: zone)
+    return prior?.end == start ? prior : nil
+  }
+
   static func last(_ cycle: ReportCycle, at now: Date, zone: TimeZone = .current) -> Self? {
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = zone
@@ -131,6 +137,42 @@ private struct LocalDigest: Codable, Sendable, Identifiable {
   }
 }
 
+// Compare hardware only. Equal repository counts do not establish identical selections.
+private enum MeanChange: Equatable {
+  case missingCurrent, missingPrevious, sparse, uneven, delta(Double)
+
+  init(_ current: MetricRollup, minutes: Int, previous: MetricRollup, priorMinutes: Int) {
+    guard let mean = current.mean, current.count > 0 else { self = .missingCurrent; return }
+    guard let prior = previous.mean, previous.count > 0 else { self = .missingPrevious; return }
+    // Compare each sensor against its own calendar length, including DST.
+    guard current.count * 5 >= minutes * 4, previous.count * 5 >= priorMinutes * 4 else {
+      self = .sparse
+      return
+    }
+    // Cross-multiply so exactly ten percentage points qualifies without rounding.
+    let difference = abs(current.count * priorMinutes - previous.count * minutes)
+    guard difference * 10 <= minutes * priorMinutes else {
+      self = .uneven
+      return
+    }
+    self = .delta(mean - prior)
+  }
+
+  func label(for metric: ReportMetric) -> String {
+    switch self {
+    case .missingCurrent: return "No readings"
+    case .missingPrevious: return "No prior readings"
+    case .sparse: return "Low coverage"
+    case .uneven: return "Uneven coverage"
+    case .delta(let difference):
+      if difference == 0 { return "Same mean" }
+      let amount = abs(difference).formatted(.number.precision(.significantDigits(1...3)))
+      let units = metric.unit == "%" ? "percentage points" : metric.unit
+      return "\(difference > 0 ? "+" : "−")\(amount) \(units)"
+    }
+  }
+}
+
 private struct DigestStore: Codable {
   var automatic = Set<ReportCycle>()
   var includeGit = false
@@ -186,6 +228,13 @@ private final class DigestModel: ObservableObject {
   @Published private(set) var store = DigestStore()
   @Published private(set) var errorText = ""
   @Published private(set) var preview: LocalDigest?
+  private var previewBaseline: LocalDigest?
+
+  func baseline(for report: LocalDigest) -> LocalDigest? {
+    guard let prior = report.id.previous else { return nil }
+    if preview != nil { return previewBaseline?.id == prior ? previewBaseline : nil }
+    return store.items.first { $0.id == prior }
+  }
   @Published private(set) var busy = false
   @Published var selected: ReportPeriod?
   @Published private(set) var blocked = false
@@ -273,10 +322,24 @@ private final class DigestModel: ObservableObject {
     worker = nil
     busy = false
     preview = nil
+    previewBaseline = nil
+  }
+
+  private var preparingQuit = false
+
+  func prepareToQuit() {
+    preparingQuit = true
+    if busy { invalidate() }
+    retryStop()
+  }
+
+  func cancelQuit() {
+    preparingQuit = false
+    check()
   }
 
   func check(preview cycle: ReportCycle? = nil) {
-    guard !busy, !blocked else { return }
+    guard !preparingQuit, !busy, !blocked else { return }
     let now = Date()
     let periods: [ReportPeriod]
     if let cycle {
@@ -299,10 +362,15 @@ private final class DigestModel: ObservableObject {
       for period in periods {
         guard token == generation else { return }
         do {
+          // Previews compare current history. Saved snapshots only use adjacent
+          // saved reports, so reopening one never reads or retains more history.
+          let prior = cycle == nil ? nil : period.previous
           let compute = Task.detached(priority: .utility) {
-            try LocalDigest.compute(period, history: history)
+            let digest = try LocalDigest.compute(period, history: history)
+            let baseline = prior.flatMap { try? LocalDigest.compute($0, history: history) }
+            return (digest, baseline)
           }
-          var report = try await withTaskCancellationHandler {
+          var (report, baseline) = try await withTaskCancellationHandler {
             try await compute.value
           } onCancel: { compute.cancel() }
           guard token == generation else { return }
@@ -314,7 +382,7 @@ private final class DigestModel: ObservableObject {
                                    commits: counts.complete && counts.repositories > 0 ? counts.total : nil)
           }
           guard token == generation else { return }
-          guard try publish(report, previewOnly: cycle != nil, selection: selection) else { return }
+          guard try publish(report, previewOnly: cycle != nil, selection: selection, baseline: baseline) else { return }
         } catch {
           if token == generation { errorText = "Couldn’t build a report from local history. Automatic reports retry in five minutes." }
           return
@@ -325,12 +393,14 @@ private final class DigestModel: ObservableObject {
 
   // The scan can finish before Forget but resume on the main actor afterward.
   // Recheck its original permit without suspending before preview or storage.
-  func publish(_ report: LocalDigest, previewOnly: Bool, selection: GitReadGate.Permit?) throws -> Bool {
+  func publish(_ report: LocalDigest, previewOnly: Bool, selection: GitReadGate.Permit?,
+               baseline: LocalDigest? = nil) throws -> Bool {
     guard report.valid else { throw CocoaError(.fileReadCorruptFile) }
     if report.git != nil {
       guard store.includeGit, selection?.active == true else { return false }
     }
     if !previewOnly { return change { $0.add(report) } }
+    previewBaseline = baseline
     preview = report
     selected = nil
     errorText = ""
@@ -339,6 +409,7 @@ private final class DigestModel: ObservableObject {
 
   func open(_ period: ReportPeriod) {
     preview = nil
+    previewBaseline = nil
     selected = period
   }
 }
@@ -349,6 +420,47 @@ private struct DigestView: View {
 
   private func format(_ value: Double?) -> String {
     value.map { $0.formatted(.number.precision(.significantDigits(1...4))) } ?? "—"
+  }
+
+  @ViewBuilder private func comparison(_ report: LocalDigest) -> some View {
+    Divider()
+    let period = report.id.cycle == .daily ? "day" : "week"
+    Text("Mean changes from the previous \(period)").font(.headline)
+    if let prior = model.baseline(for: report) {
+      Text("\(prior.id.title) · \(prior.samples.formatted()) of \(prior.id.minutes.formatted()) minute slots recorded")
+        .font(.callout)
+      if prior.samples == 0 {
+        Text("No hardware samples in the previous \(period).").foregroundStyle(.secondary)
+      } else {
+        Text("Each metric needs readings in at least 80% of minutes in both periods. A coverage gap over 10 percentage points hides the change. Missing minutes are excluded.")
+          .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        Grid(alignment: .trailing, horizontalSpacing: 14, verticalSpacing: 7) {
+          GridRow {
+            Text("Metric").gridColumnAlignment(.leading)
+            Text("Prior readings")
+            Text("Prior mean")
+            Text("Change")
+          }.font(.callout.bold())
+          ForEach(report.metrics) { current in
+            if let previous = prior.metrics.first(where: { $0.id == current.id }) {
+              let change = MeanChange(current, minutes: report.id.minutes, previous: previous,
+                                      priorMinutes: prior.id.minutes)
+              GridRow {
+                Text(current.id.label)
+                Text(previous.count.formatted())
+                Text(previous.mean == nil ? "—" : format(previous.mean) + " " + previous.id.unit)
+                Text(change.label(for: current.id))
+              }.monospacedDigit().accessibilityElement(children: .combine)
+            }
+          }
+        }
+      }
+    } else {
+      Text(model.preview == nil
+        ? "No saved report for the immediately preceding \(period) in this time zone."
+        : "The previous \(period)’s history is unavailable.")
+        .foregroundStyle(.secondary)
+    }
   }
 
   private func content(_ report: LocalDigest) -> some View {
@@ -397,6 +509,7 @@ private struct DigestView: View {
             }.monospacedDigit()
           }
         }.frame(maxWidth: .infinity, alignment: .leading)
+        comparison(report)
       }
     }.frame(maxWidth: .infinity, alignment: .leading)
   }
@@ -547,6 +660,23 @@ enum ScheduledReports {
     let autumn = iso.date(from: "2026-11-02T05:00:00Z")!
     precondition(ReportPeriod.last(.daily, at: autumn, zone: zone)?.minutes == 25 * 60)
     precondition(ReportPeriod.last(.weekly, at: monday.addingTimeInterval(100), zone: zone) == week)
+    let priorDay = day.previous!
+    precondition(priorDay.end == day.start && priorDay.minutes == 1440)
+    precondition(week.previous!.end == week.start && week.previous!.minutes == 10080)
+    func change(_ count: Int, _ prior: Int, _ mean: Double = 12) -> MeanChange {
+      MeanChange(MetricRollup(id: .cpu, count: count, mean: count == 0 ? nil : mean), minutes: day.minutes,
+                 previous: MetricRollup(id: .cpu, count: prior, mean: prior == 0 ? nil : 10), priorMinutes: priorDay.minutes)
+    }
+    let weekly = MeanChange(MetricRollup(id: .ram, count: week.minutes, mean: 8.5), minutes: week.minutes,
+                            previous: MetricRollup(id: .ram, count: 10080, mean: 9), priorMinutes: 10080)
+    precondition(weekly == .delta(-0.5))
+    precondition(change(1104, 1152) == .delta(2))
+    precondition(change(1103, 1152) == .sparse && change(1104, 1151) == .sparse)
+    precondition(change(1380, 1296, 0) == .delta(-10) && change(1380, 1295) == .uneven)
+    precondition(change(0, 1440) == .missingCurrent && change(1380, 0) == .missingPrevious)
+    precondition(change(1380, 1440, 10).label(for: .cpu) == "Same mean")
+    precondition(change(1380, 1440).label(for: .cpu).contains("percentage points"))
+    precondition(change(1380, 1440).label(for: .ram).hasSuffix("GiB"))
     let fs = FileManager.default
     let directory = fs.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try fs.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -592,6 +722,19 @@ enum ScheduledReports {
     let attributes = try fs.attributesOfItem(atPath: path.path)
     precondition((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
     let second = DigestModel(directory: directory)
+    // Existing files retain their schema and settings. Do not bridge missing days.
+    let adjacent = try LocalDigest.compute(priorDay, history: history)
+    let skipped = try LocalDigest.compute(priorDay.previous!, history: history)
+    let otherZone = ReportPeriod.last(.daily, at: Date(timeIntervalSince1970: Double(day.start)),
+                                      zone: TimeZone(identifier: "America/Toronto")!)!
+    precondition(otherZone.start == priorDay.start && otherZone.end == day.start && otherZone != priorDay)
+    let elsewhere = try LocalDigest.compute(otherZone, history: history)
+    precondition(second.change { $0.add(skipped); $0.add(elsewhere); $0.add(digest) })
+    second.open(day)
+    precondition(second.baseline(for: digest) == nil)
+    precondition(second.change { $0.add(adjacent) })
+    precondition(second.baseline(for: digest)?.metrics.first?.mean == 44)
+    precondition(second.store.automatic == [.daily, .weekly] && !second.store.includeGit)
     let view = NSHostingView(rootView: DigestView(model: second))
     view.sizingOptions = []
     view.frame = NSRect(x: 0, y: 0, width: 680, height: 465)
@@ -674,6 +817,7 @@ enum ScheduledReports {
     live.check(preview: .daily)
     waitForCheck()
     precondition(live.preview != nil && live.store.items.isEmpty)
+    precondition(live.baseline(for: live.preview!)?.id == live.preview!.id.previous)
     live.configure { $0.automatic = [.daily, .weekly] }
     waitForCheck()
     precondition(live.store.items.count == 2)
@@ -681,6 +825,11 @@ enum ScheduledReports {
     precondition(!live.busy && live.store.items.count == 2)
     live.clear()
     live.configure { $0.automatic = [.daily] }
+    live.prepareToQuit()
+    live.check()
+    precondition(!live.busy && live.store.items.isEmpty)
+    live.cancelQuit()
+    precondition(live.busy)
     live.clear()
     precondition(live.store.items.isEmpty && !live.busy)
     try Data("invalid".utf8).write(to: path)
@@ -688,7 +837,16 @@ enum ScheduledReports {
     precondition(invalid.blocked && !invalid.change { $0.includeGit = true })
     let untouched = try Data(contentsOf: path)
     precondition(untouched == Data("invalid".utf8))
-    print("Daily and weekly reports passed DST, boundaries, coverage, duplicates, catch-up, retention, clear and malformed state tests.")
+    print("Daily and weekly reports passed DST, adjacent comparisons, coverage thresholds, duplicates, catch-up, retention, clear and malformed state tests.")
   }
   #endif
+}
+
+extension ScheduledReports {
+  @MainActor static func retryPendingOptOut() -> Bool {
+    model?.prepareToQuit()
+    return model?.needsRetry == true
+  }
+
+  static func cancelQuit() { model?.cancelQuit() }
 }

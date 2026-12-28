@@ -481,3 +481,10 @@ extension BackgroundCollection {
   }
 }
 #endif
+
+extension BackgroundCollection {
+  @MainActor static func retryPendingOptOut() -> Bool {
+    shared.retryStop()
+    return shared.unsavedStop
+  }
+}

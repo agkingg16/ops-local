@@ -197,6 +197,16 @@ private struct PillDesign: Codable, Equatable {
   var theme = PillTheme.system
   var colors: [String: PillInk] = [:]
   var windows: [String: Limit] = [:]
+  var highest = Set<QuotaSource>()
+  // Durations are positive. Reserve -1 for the shared default and 0 for automatic selection.
+  func selection(for source: QuotaSource) -> Int {
+    highest.contains(source) ? 0 : windows[source.rawValue]?.rawValue ?? -1
+  }
+  mutating func select(_ minutes: Int, for source: QuotaSource) {
+    highest.remove(source)
+    if minutes == 0 { highest.insert(source) }
+    windows[source.rawValue] = Limit(rawValue: minutes)
+  }
   var remaining = false
   var floating = true
   var opacity = 95
@@ -205,7 +215,7 @@ private struct PillDesign: Codable, Equatable {
   init() {}
 
   private enum CodingKeys: String, CodingKey {
-    case order, mode, theme, colors, windows, remaining, floating, opacity, warning, origin
+    case order, mode, theme, colors, windows, highest, remaining, floating, opacity, warning, origin
   }
 
   // Migrate missing appearance fields while still rejecting corrupt values.
@@ -216,6 +226,7 @@ private struct PillDesign: Codable, Equatable {
     if box.contains(.mode) { mode = try box.decode(PillMode.self, forKey: .mode) }
     if box.contains(.theme) { theme = try box.decode(PillTheme.self, forKey: .theme) }
     if box.contains(.colors) { colors = try box.decode([String:PillInk].self, forKey: .colors) }
+    highest = try box.decodeIfPresent(Set<QuotaSource>.self, forKey: .highest) ?? []
     if box.contains(.windows) { windows = try box.decode([String:Limit].self, forKey: .windows) }
     if box.contains(.remaining) { remaining = try box.decode(Bool.self, forKey: .remaining) }
     if box.contains(.floating) { floating = try box.decode(Bool.self, forKey: .floating) }
@@ -229,7 +240,7 @@ private struct PillDesign: Codable, Equatable {
       && (1...100).contains(warning) && colors.keys.allSatisfy { QuotaSource(rawValue: $0) != nil }
       && windows.allSatisfy { key, limit in
         guard let source = QuotaSource(rawValue: key) else { return false }
-        return source != .duet || limit == .week
+        return !highest.contains(source) && (source != .duet || limit == .week)
       }
       && (origin.map { $0.x.isFinite && $0.y.isFinite && abs($0.x) < 100000 && abs($0.y) < 100000 } ?? true)
   }
@@ -281,7 +292,8 @@ private extension Observation {
     let elapsed = window - reset.timeIntervalSince(at)
     guard elapsed >= 86400, elapsed < window else { return nil }
     let projected = percent * window / elapsed
-    if projected >= 100 { return "At this pace you may run out before reset." }
+    if projected == 100 { return "At this pace you may reach the limit at reset." }
+    if projected > 100 { return "At this pace you may run out before reset." }
     return "At this pace · about \(quotaValue(projected)) used by reset."
   }
 }
@@ -296,12 +308,30 @@ private extension QuotaModel {
     }
   }
   func limit(for source: QuotaSource) -> Limit {
-    style.windows[source.rawValue] ?? settings.limit
+    if style.highest.contains(source) {
+      // Compare used percentages only. The left/used display toggle does
+      // not change the chosen window. Preserve its identity after expiry.
+      let points = current[source] ?? []
+      if let winner = points.filter({ $0.current(now) }).max(by: { $0.percent < $1.percent }) {
+        return winner.limit
+      }
+      if let last = points.max(by: {
+        $0.expires == $1.expires ? $0.percent < $1.percent : $0.expires < $1.expires
+      }) { return last.limit }
+    }
+    return style.windows[source.rawValue] ?? settings.limit
+  }
+  func awaitingWindow(_ source: QuotaSource) -> Bool {
+    style.highest.contains(source) && current[source]?.isEmpty != false
+  }
+  func windowLabel(_ source: QuotaSource, abbreviated: Bool = false) -> String {
+    if awaitingWindow(source) { return abbreviated ? "Auto" : "Highest active usage" }
+    return abbreviated ? limit(for: source).abbreviation : limit(for: source).title
   }
   var sharedPillLimit: Limit? {
     guard let first = style.order.first else { return nil }
     let common = limit(for: first)
-    return style.order.allSatisfy { limit(for: $0) == common } ? common : nil
+    return style.order.allSatisfy { !awaitingWindow($0) && limit(for: $0) == common } ? common : nil
   }
   func choices(for source: QuotaSource) -> [Limit] {
     if source == .duet { return [.week] }
@@ -331,14 +361,14 @@ private extension QuotaModel {
       if let reset = old.reset, reset <= now { return "Reset due" }
       return old.at > now ? "Check clock" : "Stale"
     }
-    if source == .duet && limit(for: source) != .week { return "Weekly only" }
+    if source == .duet && !style.highest.contains(source) && limit(for: source) != .week { return "Weekly only" }
     return current[source] == nil ? "No reading" : "Unavailable"
   }
   func currentInk(_ source: QuotaSource) -> PillInk? {
     latest(source) == nil ? nil : style.ink(source)
   }
   func pillSummary(_ source: QuotaSource) -> String {
-    let window = limit(for: source).title
+    let window = windowLabel(source)
     guard let reading = latest(source) else { return window + ", " + unavailable(source) }
     let value = style.remaining ? quotaValue(100 - reading.percent) + " left" : quotaValue(reading.percent) + " used"
     let warning = reading.percent >= Double(style.warning) ? ", usage warning" : ""
@@ -348,7 +378,7 @@ private extension QuotaModel {
     return spoken
   }
   func details(_ source: QuotaSource) -> String {
-    var result = [source.caption, limit(for: source).title]
+    var result = [source.caption, windowLabel(source)]
     if let reading = latest(source) {
       result.append("\(quotaValue(reading.percent)) used · \(quotaValue(100 - reading.percent)) left")
       result.append(reading.countdown(now))
@@ -468,9 +498,18 @@ private final class QuotaModel: ObservableObject {
   }
 
   @Published private(set) var needsClear = false
+  // An orphaned file discovered on launch is not permission to delete it.
+  private var requestedClear = false
+
+  func retryPendingOptOut() -> Bool {
+    guard requestedClear, needsClear else { return false }
+    clearSaved()
+    return needsClear
+  }
 
   func clearSaved() {
     guard !settings.history else { return }
+    requestedClear = true
     history = QuotaHistory()
     // Drop timeline snapshots immediately, even if the disk operation fails.
     NotificationCenter.default.post(name: Notification.Name("opsLocalQuotaHistoryCleared"), object: nil)
@@ -483,6 +522,7 @@ private final class QuotaModel: ObservableObject {
       return
     }
     needsClear = unlink(file.path) != 0 && errno != ENOENT
+    requestedClear = needsClear
     healthy = !needsClear
     errorMessage = needsClear ? "Recording stopped. Couldn’t remove quota-history.json." : ""
   }
@@ -535,6 +575,21 @@ private final class QuotaModel: ObservableObject {
     return result
   }
 
+  private var lastHomeReadings = [String]()
+  func homeReadings(at date: Date) -> [String] {
+    QuotaSource.allCases.flatMap { source in
+      (current[source] ?? []).filter { $0.current(date) }.map {
+        source.title + " · " + $0.limit.abbreviation + " · " + quotaValue(100 - $0.percent) + " left"
+      }
+    }
+  }
+  func notifyIfChanged(at date: Date) {
+    let next = homeReadings(at: date)
+    guard next != lastHomeReadings else { return }
+    lastHomeReadings = next
+    NotificationCenter.default.post(name: QuotaDashboard.readingsChanged, object: nil)
+  }
+
   func advanceClock() { now = Date() }
 
   func tick() {
@@ -550,6 +605,11 @@ private final class QuotaModel: ObservableObject {
 private func quotaValue(_ percent: Double) -> String {
   if percent > 0 && percent < 0.1 { return "<0.1%" }
   if percent < 100 && percent > 99.9 { return ">99.9%" }
+  // Do not round across a whole-percent warning boundary in either display mode.
+  let integer = percent.rounded()
+  if percent != integer && (percent * 10).rounded() == integer * 10 {
+    return (percent < integer ? "<" : ">") + String(Int(integer)) + "%"
+  }
   return String(format: percent.rounded() == percent ? "%.0f%%" : "%.1f%%", percent)
 }
 
@@ -600,8 +660,8 @@ private struct QuotaPanel: View {
       HStack {
         Circle().fill(model.currentInk(source)?.color ?? Color.secondary).frame(width: 9, height: 9).accessibilityHidden(true)
         Text(source.caption).font(.headline)
-        Text(limit.abbreviation).font(.caption).foregroundStyle(.secondary)
-          .accessibilityLabel(limit.title + " limit")
+        Text(model.windowLabel(source, abbreviated: true)).font(.caption).foregroundStyle(.secondary)
+          .accessibilityLabel(model.windowLabel(source) + " limit")
         Spacer()
         if let point = model.latest(source) {
           if point.percent >= Double(model.style.warning) {
@@ -627,7 +687,7 @@ private struct QuotaPanel: View {
             .help("Estimate assumes the observed weekly rate continues. No usage is predicted for rolling windows.")
         }
       }
-      if model.settings.history {
+      if model.settings.history && !model.awaitingWindow(source) {
         if let peak = present.max() {
           QuotaChart(limit: limit, source: source, values: values, now: model.now, period: model.period)
           HStack {
@@ -779,7 +839,7 @@ private struct GaugeButton: View {
     let mode = model.style.mode
     let value = fraction.map(quotaValue)
     let details = model.details(source)
-    let window = model.limit(for: source).abbreviation
+    let window = model.windowLabel(source, abbreviated: true)
     return Button {
       if !preview { QuotaDashboard.showSource(source) }
     } label: {
@@ -888,12 +948,13 @@ private struct PillOptions: View {
       }.disabled(index != nil && style.order.count == 1)
         .help(source.caption).accessibilityLabel(source.caption)
       Spacer()
-      Picker("Limit", selection: Binding(get: { style.windows[source.rawValue] }, set: { limit in
-        model.configure { $0.windows[source.rawValue] = limit }
+      Picker("Limit", selection: Binding(get: { style.selection(for: source) }, set: { choice in
+        model.configure { $0.select(choice, for: source) }
       })) {
-        Text("Default").tag(nil as Limit?)
+        Text("Default").tag(-1)
+        Text("Highest").tag(0)
         ForEach(model.choices(for: source), id: \.self) { limit in
-          Text(limit.title).tag(Optional(limit))
+          Text(limit.title).tag(limit.rawValue)
         }
       }.labelsHidden().frame(width: 98).accessibilityLabel(source.caption + " limit")
       Picker("Color", selection: Binding(get: { style.ink(source) }, set: { ink in
@@ -952,13 +1013,14 @@ private struct PillOptions: View {
       HStack {
         Text("Providers in display order").font(.headline)
         Spacer()
-        Button("Use default for all") { model.configure { $0.windows.removeAll() } }
-          .disabled(style.windows.isEmpty)
+        Button("Use default for all") {
+          model.configure { $0.windows.removeAll(); $0.highest.removeAll() }
+        }.disabled(style.windows.isEmpty && style.highest.isEmpty)
       }
       ForEach(style.order + QuotaSource.allCases.filter { !style.order.contains($0) }) { source in
         selection(source)
       }
-      Text("Checkboxes control pill visibility. Limit choices apply to the pill and AI usage. Duet reports weekly only. Set up readings in Connections or Background collection.")
+      Text("Checkboxes control pill visibility. Highest selects the active limit with the most usage by percentage in both the pill and AI usage. Duet reports weekly only. Set up readings in Connections or Background collection.")
         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       Divider()
       Picker("Appearance", selection: binding(\.theme)) {
@@ -993,6 +1055,8 @@ private struct PillOptions: View {
 @MainActor
 enum QuotaDashboard {
   private static var model: QuotaModel?
+
+  static func retryPendingOptOut() -> Bool { model?.retryPendingOptOut() ?? false }
   private static var window: NSWindow?
   private static var pill: NSPanel?
   private static var timer: Timer?
@@ -1002,18 +1066,20 @@ enum QuotaDashboard {
   static let readingsChanged = Notification.Name("opsLocalQuotaReadingsChanged")
 
   private static func scheduleExpiry() {
-    defer { NotificationCenter.default.post(name: readingsChanged, object: nil) }
-    expiry?.invalidate()
-    expiry = nil
     guard let model else { return }
     let now = Date()
+    defer { model.notifyIfChanged(at: now) }
     // A reset can pass between recording a reading and scheduling a wake.
     // In that case refresh now instead of leaving a stale gauge until the next poll.
     let readings = model.current.values.flatMap { $0 }
     if readings.contains(where: { $0.current(model.now) != $0.current(now) }) { model.advanceClock() }
     // After a reading goes stale, its label must still change at reset.
     let deadlines = readings.map { $0.expires } + readings.compactMap { $0.reset }
-    guard let next = deadlines.filter({ $0 > now }).min() else { return }
+    let next = deadlines.filter { $0 > now }.min()
+    if let expiry, expiry.isValid, expiry.fireDate == next { return }
+    expiry?.invalidate()
+    expiry = nil
+    guard let next else { return }
     let wake = Timer(fire: next, interval: 0, repeats: false) { _ in
       Task { @MainActor in
         model.advanceClock()
@@ -1024,14 +1090,8 @@ enum QuotaDashboard {
     expiry = wake
   }
 
-  // Return only recorded weekly peaks, never inferred provider activity.
   static func homeReadings(at date: Date) -> [String] {
-    guard let model else { return [] }
-    return QuotaSource.allCases.flatMap { source in
-      (model.current[source] ?? []).filter { $0.current(date) }.map {
-        source.title + " · " + $0.limit.abbreviation + " · " + quotaValue(100 - $0.percent) + " left"
-      }
-    }
+    model?.homeReadings(at: date) ?? []
   }
 
   static func peaks(from: Date, to: Date) -> [Int: [String: Double]]? {
@@ -1271,6 +1331,8 @@ enum QuotaDashboard {
     let stopped = QuotaModel(folder)
     precondition(!stopped.settings.history && stopped.needsClear)
     try fs.removeItem(at: file)
+    try Data("retained".utf8).write(to: file)
+    precondition(!stopped.retryPendingOptOut() && stopped.needsClear && fs.fileExists(atPath: file.path))
     stopped.clearSaved()
     precondition(!stopped.needsClear && stopped.history.rows.isEmpty)
     // A broken preference destination cannot silently re-enable writes.
@@ -1292,8 +1354,9 @@ enum QuotaDashboard {
     stopped.change { $0.history = true }
     let afterStop = try Data(contentsOf: file)
     precondition(beforeStop == afterStop && !stopped.settings.history)
+    precondition(stopped.retryPendingOptOut())
     try fs.removeItem(at: config)
-    stopped.clearSaved()
+    precondition(!stopped.retryPendingOptOut())
     precondition(!stopped.needsClear && !fs.fileExists(atPath: file.path))
     precondition(!QuotaModel(folder).settings.history)
     let trial = folder.appendingPathComponent("pill-fixture")
@@ -1353,6 +1416,15 @@ enum QuotaDashboard {
     precondition(demo.currentInk(.gemini) == nil && demo.unavailable(.gemini) == "Reset due")
     demo.invalidate(.gemini)
     precondition(demo.currentInk(.gemini) == nil && !demo.details(.gemini).contains("%"))
+    precondition(quotaValue(79.99) == "<80%" && quotaValue(80) == "80%" && quotaValue(80.01) == ">80%")
+    precondition(quotaValue(100 - 79.99) == ">20%" && quotaValue(100 - 80.01) == "<20%")
+    func forecast(_ value: Double) -> String? {
+      Observation(provider: .claude, limit: .week, at: now, percent: value,
+                  reset: now.addingTimeInterval(302400)).pace(now)
+    }
+    precondition(forecast(49.95)?.contains("by reset") == true)
+    precondition(forecast(50)?.contains("at reset") == true)
+    precondition(forecast(50.05)?.contains("before reset") == true)
     let plain = Observation(provider: .codex, limit: .week, at: now, percent: 0, reset: nil)
     precondition(!plain.current(now.addingTimeInterval(-1)) && plain.current(now.addingTimeInterval(899.9)))
     precondition(!plain.current(now.addingTimeInterval(900)))
@@ -1404,6 +1476,37 @@ enum QuotaDashboard {
     precondition(mixed.sharedPillLimit == .day)
     mixed.configure { $0.windows.removeAll() }
     precondition(QuotaModel(trial).sharedPillLimit == .short && mixed.latest(.codex) == nil)
+    mixed.configure { $0.select(0, for: .codex); $0.remaining = true }
+    let auto = QuotaModel(trial)
+    precondition(auto.style.selection(for: .codex) == 0 && auto.sharedPillLimit == nil)
+    let both = CodexUsage(windows: [
+      CodexWindow(label: "5-hour limit", usedPercent: 85, resetsAt: now.addingTimeInterval(10), windowMinutes: 300),
+      CodexWindow(label: "Weekly limit", usedPercent: 22, resetsAt: nil, windowMinutes: 10080)
+    ], observedAt: now, resetCredits: nil)
+    let changed = DispatchSemaphore(value: 0)
+    let token = NotificationCenter.default.addObserver(forName: readingsChanged, object: nil, queue: nil) { _ in changed.signal() }
+    defer { NotificationCenter.default.removeObserver(token) }
+    auto.record(.codex, both, at: now)
+    precondition(auto.sharedPillLimit == .short && auto.pillSummary(.codex).contains("15% left, usage warning"))
+    auto.notifyIfChanged(at: now)
+    precondition(changed.wait(timeout: .now()) == .success)
+    auto.configure { $0.opacity = 75 }
+    auto.notifyIfChanged(at: now.addingTimeInterval(2))
+    precondition(changed.wait(timeout: .now()) == .timedOut)
+    auto.record(.codex, both, at: now.addingTimeInterval(10))
+    precondition(auto.sharedPillLimit == .week && auto.latest(.codex)?.percent == 22)
+    auto.notifyIfChanged(at: now.addingTimeInterval(10))
+    precondition(changed.wait(timeout: .now()) == .success)
+    auto.notifyIfChanged(at: now.addingTimeInterval(900))
+    precondition(changed.wait(timeout: .now()) == .success)
+    let tied = CodexUsage(windows: [
+      CodexWindow(label: "5-hour limit", usedPercent: 40, resetsAt: nil, windowMinutes: 300),
+      CodexWindow(label: "Weekly limit", usedPercent: 60, resetsAt: nil, windowMinutes: 10080)
+    ], observedAt: now, resetCredits: nil)
+    auto.record(.codex, tied, at: now.addingTimeInterval(900))
+    precondition(auto.pillSummary(.codex) == "Weekly, Stale")
+    auto.configure { $0.select(300, for: .codex) }
+    precondition(auto.style.highest.isEmpty && auto.style.selection(for: .codex) == 300)
     demo.record(.codex, extra, at: now)
     precondition(demo.pillSummary(.claude).contains("92% used, usage warning"))
     precondition(demo.pillSummary(.duet).contains("0% used"))

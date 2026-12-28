@@ -1302,3 +1302,10 @@ enum UsageMetadata {
   }
   #endif
 }
+
+extension UsageMetadata {
+  @MainActor static func retryPendingOptOut() -> Bool {
+    for source in sources { source.retryStop() }
+    return sources.contains { $0.unsavedStop }
+  }
+}

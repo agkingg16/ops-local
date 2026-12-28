@@ -52,6 +52,7 @@ isolated() {
     PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 "$@"
 }
 cd "$source_dir"
+isolated python3 -B Tests/PreviewVerifierChecks.py
 isolated scripts/test.sh
 if [[ -x scripts/install-local.sh ]]; then
     applications="$work/home/Applications"
@@ -97,7 +98,8 @@ if [[ -x scripts/install-local.sh ]]; then
         printf '%s\n' '{"setupGuideCompleted":true}' > "$profile/onboarding.json"
         printf '%s\n' '[]' > "$profile/archive.json"
         (cd "$profile" && shasum -a 256 ./*.json) > "$work/before-upgrade.sha256"
-        isolated scripts/install-local.sh --upgrade --no-open
+        # A local install must stay ad hoc even in a maintainer’s signing environment.
+        isolated env OPS_SIGN_IDENTITY=unused-for-local-install scripts/install-local.sh --upgrade --no-open
         (cd "$profile" && shasum -a 256 -c "$work/before-upgrade.sha256")
         [[ $(stat -f '%i' "$target") != "$before" ]]
         [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$target/Contents/Info.plist") == "$source_version" ]]
@@ -114,6 +116,7 @@ cd dist
 archive=(Ops-Local-*-arm64-local.zip)
 [[ ${#archive[@]} == 1 && -f "${archive[0]}" ]]
 isolated shasum -a 256 -c "${archive[0]}.sha256"
+isolated python3 -B ../scripts/verify-preview.py "${archive[0]}" "${archive[0]}.sha256"
 isolated ditto -x -k "${archive[0]}" "$work/unpacked"
 app="$work/unpacked/Ops Local.app"
 isolated codesign --verify --deep --strict "$app"

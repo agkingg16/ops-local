@@ -4,9 +4,12 @@ Watch CPU, memory, storage, graphics, network and battery from your Mac’s menu
 
 **[Download Ops Local for Mac](https://github.com/agkingg16/ops-local/releases/download/v0.8.0/Ops-Local-0.8.0-arm64.zip)** · Apple silicon · macOS 14 or newer · [MIT](LICENSE)
 
-**0.10.0 local preview** · The download above is 0.8.0. [Build this checkout](#build-on-your-mac)
-to try Home, customizable quota gauges, opt-in background checks, session
-and app activity, workflow results, Timeline, Git activity and reports.
+**0.10.1 local preview** · The download above is 0.8.0. [Build this checkout](#build-on-your-mac)
+to try Home, customizable quota gauges, opt-in background checks, app
+activity, workflow results and Timeline. This preview adds
+[Gemini CLI sessions](#read-gemini-cli-sessions),
+[hardware history transfer](#transfer-hardware-history) and
+[report comparisons](#save-automatic-reports).
 
 ## Install the Mac app
 
@@ -39,6 +42,8 @@ old app. It prints the location of the previous app bundle for rollback.
 Preferences and history live in Application Support and the installer leaves
 them in place. To roll back, quit Ops Local, move the newer app aside and
 move the retained app back to `~/Applications/Ops Local.app`.
+If you replace a Developer ID app with a local build, the local copy loses
+the ability to check updates against the original signing team.
 Hardware monitoring needs no Homebrew, Python, Node or Postgres setup. The app
 and sensor helper are self-contained and local builds are ad-hoc signed. Sign in
 to optional AI tools separately before connecting them in Ops Local.
@@ -46,7 +51,7 @@ to optional AI tools separately before connecting them in Ops Local.
 To keep a ZIP for the Mac where you built it, run `./scripts/package.sh` and
 open `dist`. The source tests are available separately as `./scripts/test.sh`.
 
-## What to try in the 0.10.0 local preview
+## What to try in the 0.10.1 local preview
 
 The following sections describe this checkout. Some controls will be missing
 if you installed the [0.8.0 download](#install-the-mac-app). Build the preview
@@ -63,6 +68,8 @@ for This Mac. The ellipsis menu on either tab includes **Quick start** and
 **Privacy guide**. Use **Widgets** to show or hide AI sessions, Limits now, Git
 activity, This Mac, App activity and Workflow results. Keep at least one.
 **Show all** restores visibility. Click a summary to open its details.
+Right-click a widget to hide it or move it to the first position.
+Right-click **AI sessions** for **Session folders…** and **Gemini CLI…**.
 Hiding a widget leaves its source settings alone.
 
 **Today** starts at local midnight. **This week** starts on Monday at local
@@ -88,6 +95,7 @@ Look at its last check and any warnings before interpreting the totals.
 | --- | --- | --- |
 | Automatic checks… | Enable individual providers | Immediately, then every 1, 5, 10, 15, 30 or 60 minutes |
 | Session activity… | Select a provider and folder, then turn on **Collect while open** | Immediately, then every 5, 15 or 60 minutes |
+| Gemini CLI sessions… | Choose the local Gemini CLI folder, then turn on **Collect while open** | Immediately, then every 15 minutes |
 | App activity… | Choose local apps, then **Start sampling** | Every 5, 15 or 30 seconds |
 | Workflow results… | Choose a folder and confirm **Enable checks** | Immediately, then every 1, 5, 15, 30 or 60 minutes |
 | Reports… | Enable daily or weekly snapshots | Checks for completed periods about every five minutes |
@@ -99,7 +107,9 @@ login, choose **Open at Login** in the meter’s right-click menu.
 If you see a warning after turning a source off, the previous setting can
 return on relaunch. Check free space and write access to the profile, then
 use the [retry control for that source](PRIVACY.md#if-a-stop-or-removal-fails)
-before quitting.
+before quitting. A normal quit retries pending stops. If **Some privacy
+changes couldn’t be saved** appears, choose **Keep open** to retry.
+If you choose **Quit anyway**, earlier settings may resume on launch.
 
 ### Inspect session totals and estimated costs
 
@@ -140,6 +150,25 @@ incomplete final lines, unsupported formats and skipped files can leave totals
 partial. Raw logs may contain private messages. See [Privacy](PRIVACY.md)
 before enabling this reader.
 
+### Read Gemini CLI sessions
+
+Right-click a meter, open **Gemini CLI sessions…** and click **Choose
+folder…**. Press **⇧⌘G**, enter `~/.gemini/tmp`, then select that folder.
+Turn on **Collect while open**. This reader runs independently of Antigravity
+and requires no provider sign-in. Choose **Read now** for an extra scan.
+
+Review responses by model for 24 hours, 7 days or 30 days. The reader groups
+repeated updates by session and message ID. Totals use reported tokens only
+when input, output and total counts are consistent. Cached input counts
+once. Check the missing counts and skipped records before using a total.
+
+Scans look under each project’s `chats` folder for `session-*.json` and
+`session-*.jsonl`. Files over 8 MiB are skipped. Each pass has an eight-second
+budget and limits of 64 MiB, 1,024 files, 16,384 directory entries and
+20,000 distinct responses. Large collections can yield an incomplete or
+unavailable result. Turn off collection to clear in-memory results.
+**Forget folder** also removes the saved selection.
+
 ### Save a conversation excerpt
 
 Right-click a meter and open **Conversation archive…**. Choose **Add text**,
@@ -163,6 +192,8 @@ that may include 60 seconds of inactivity can leave time uncounted. Short
 visits can be missed. Select Today, 7 days or 30 days to compare sampled time.
 Use **Pause** to stop sampling and keep totals. Remove an app to clear its
 rows, or choose **Reset activity…** to stop and clear the whole selection.
+If the clock moves behind the latest saved hour, sampling pauses until
+that hour arrives again. Check your Mac’s date and time before resetting.
 
 ### Read workflow results
 
@@ -247,6 +278,22 @@ remain for a while. If cleanup pauses after a clock change, check the
 Mac’s date and time before reviewing the retention setting. **Clear
 history…** removes hardware samples without changing your chosen policy.
 
+### Transfer hardware history
+
+Right-click a meter in the source profile and choose **Transfer hardware
+history…**. Set **From** and **Through** for up to 365 days and click
+**Export…**. Save the unencrypted `.jsonl` file somewhere private.
+The hardware report CSV contains summary statistics and cannot be imported.
+
+Open **Transfer hardware history…** in the destination profile. Choose
+**Preview file…**, confirm the sample count and date range, then click
+**Import missing minutes**. Only use a trusted Ops Local file up to 768 MiB.
+The preview counts all samples in the file. The final totals show how many
+were added, already present or outside the profile’s retention period.
+Existing minutes stay intact even if some readings are missing.
+**You cannot undo individual additions.** Use a separate profile if you
+want to keep readings from different Macs apart.
+
 ### Explore your timeline
 
 Select **Timeline** on the dashboard or right-click a meter. Pick a date
@@ -270,7 +317,7 @@ or workflow results.
 
 ### Connect local Git folders
 
-In **Git activity**, choose **Add repository** and select a trusted local
+In **Git activity**, choose **Add repository…** and select a trusted local
 repository root. Add up to eight per profile. The chart counts commits
 reachable from local branches in seven rolling 24-hour windows, through
 the last complete minute. All contributors and merges are included.
@@ -283,7 +330,12 @@ Regular owned repositories are supported. Linked worktrees, shallow clones
 and repositories with object alternates are excluded. Unavailable, timed-out
 or oversized reads (over 50,000 commits per checkout per period) leave an
 incomplete result. The app never fetches or pushes. **Forget** removes
-the stored path without changing the repository.
+the stored selection without changing the repository.
+
+If an older selection shows **Unavailable**, or you replaced the checkout
+or its `.git` folder, verify that you trust the current repository. Click
+**Choose again…**, select the same path and click **Confirm repository**.
+For a new location, use **Forget** and then **Add repository…**.
 
 ### Save automatic reports
 
@@ -296,6 +348,17 @@ While the app runs it checks about every five minutes. At launch or when
 you enable a schedule, it catches up the most recent completed period
 only. Quit the app to stop checks. Optional login launch is available in
 the default profile. Reports don’t require a Codex task or an AI account.
+
+**Preview yesterday** and **Preview last week** compare hardware means
+with the immediately preceding day or Monday–Sunday week in local history.
+Saved reports use the adjacent saved report in the same time zone. If it
+is missing, the comparison stays unavailable. Git counts are shown separately.
+
+Each metric needs readings in at least 80% of the minute slots in both
+periods. The comparison also requires coverage within 10 percentage points.
+These checks use each period’s actual length, including clock changes.
+Missing readings are excluded. A change from 40% to 45% is shown as an
+increase of 5 percentage points.
 
 Saved reports are snapshots. **Open in Timeline** uses currently available
 history and selected folders for the same period in the same time zone.
@@ -356,8 +419,9 @@ set the warning percentage used, choose the appearance and background opacity,
 and toggle **Keep on top**.
 
 Choose a **Default limit** for the pill and AI usage. Beside each provider,
-keep **Default** or pick a specific window. For example, select a 5-hour
-default and choose the weekly window for Duet, which only reports weekly
+keep **Default**, pick a window or choose **Highest** to follow the
+active limit with the greatest percentage used. For example, select a
+5-hour default and choose the weekly window for Duet, which only reports weekly
 usage. **Use default for all** clears overrides. Visibility checkboxes affect
 only the pill. Hover over a gauge to confirm its window and reset time.
 Drag the dotted handle to move the pill or use **Reset position**.
@@ -488,7 +552,7 @@ without a Git checkout or a build. Obtain the verifier and the archive's
 SHA-256 sidecar through a trusted channel.
 
 ```sh
-python3 -B scripts/verify-preview.py Ops-Local-0.10.0-arm64-local.zip Ops-Local-0.10.0-arm64-local.zip.sha256
+python3 -B scripts/verify-preview.py Ops-Local-0.10.1-arm64-local.zip Ops-Local-0.10.1-arm64-local.zip.sha256
 ```
 
 It checks the archive entries and signatures before running the packaged
@@ -516,6 +580,13 @@ widgets, source selections and schedules. **Already open** means you can use
 that copy’s meter. Closing the picker leaves all copies running. Quit each
 profile separately. Multiple enabled profiles can check the same signed-in
 account independently.
+
+Right-click a meter to check the profile name at the top of the menu
+before changing settings or quitting. Named profiles also show their name
+when you hover over a meter. The profile picker verifies that the support
+folder and selected profile are the same directories when the new copy
+opens. If either changed, check the folders and use **Refresh** in the
+picker before trying again.
 
 You can also start a profile from Terminal. From the app’s folder, run
 `"./Ops Local.app/Contents/MacOS/OpsLocal" --profile rehearsal`. Profile names

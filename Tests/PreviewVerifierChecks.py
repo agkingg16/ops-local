@@ -54,6 +54,14 @@ class PreviewVerifier(unittest.TestCase):
         checksum.write_text(f"{digest}  {self.archive.name}\n")
         return checksum
 
+    def test_preview_version_matches_installer(self):
+        for version in ("0.0.0", "0.10.0", "999999.999999.999999"):
+            self.assertEqual(verifier.preview_version(f"Ops-Local-{version}-arm64-local.zip"), version)
+        for version in ("00.1.2", "1.02.3", "1.2.03", "1000000.1.2", "1.1000000.2",
+                        "1.2.1000000", "1.2", "1.2.3.4", "1.2.3-beta", "1.2.３"):
+            with self.subTest(version=version), self.assertRaises(verifier.InvalidPreview):
+                verifier.preview_version(f"Ops-Local-{version}-arm64-local.zip")
+
     def test_rejects_wrong_checksum_before_unpack(self):
         self.make_zip()
         staged = self.folder / "private.zip"

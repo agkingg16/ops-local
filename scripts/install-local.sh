@@ -84,6 +84,11 @@ if [[ -e "$target" || -L "$target" ]]; then
         fail "Ops Local $installed_version is newer than source version $source_version. The installed app was left in place."
     $upgrade || fail "Ops Local $installed_version is installed. To replace it with $source_version, rerun with --upgrade."
     require_closed
+    if /usr/bin/codesign --verify --strict --test-requirement \
+        '=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' \
+        "$target" 2>/dev/null; then
+        echo 'Warning: this upgrade replaces a Developer ID app with an ad hoc local build. The new app cannot verify updates against the original signing team.' >&2
+    fi
     installed_identity=$(/usr/bin/stat -f '%d:%i' "$target")
 elif $upgrade; then
     fail 'No installed Ops Local was found at the upgrade path. Run without --upgrade for a fresh install.'
@@ -105,7 +110,7 @@ trap 'exit 143' TERM
 staged="$stage/Ops Local.app"
 /usr/bin/ditto "$candidate" "$staged"
 verify_bundle "$staged" || fail 'The staged copy failed identity or signature verification.'
-scripts/audit.sh "$staged"
+OPS_SIGN_IDENTITY=- scripts/audit.sh "$staged"
 
 # Serialize publication, including checking the identity of the app being
 # exchanged. First installs still use a no-replace rename.

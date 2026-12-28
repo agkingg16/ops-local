@@ -17,11 +17,48 @@ struct GitActivityCounts: Sendable {
   var total: Int { perMinute.values.reduce(0, +) }
 }
 
+private struct GitDirectoryID: Codable, Equatable, Sendable {
+  let device: dev_t
+  let inode: ino_t
+
+  init?(_ fd: Int32) {
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+      info.st_uid == geteuid(), info.st_mode & 0o022 == 0 else { return nil }
+    device = info.st_dev
+    inode = info.st_ino
+  }
+
+  var objectPath: String { "/.vol/\(device)/\(inode)" }
+}
+
+private struct GitIdentity: Codable, Equatable, Sendable {
+  let root: GitDirectoryID
+  let git: GitDirectoryID
+}
+
+private struct GitFolder: Codable, Equatable, Sendable {
+  let path: String
+  let identity: GitIdentity?
+
+  // A legacy path is display-only. Only a new picker selection may pin it.
+  var authorized: Bool {
+    guard let identity else { return false }
+    return GitFolders.opened(path, expected: identity) != nil
+  }
+}
+
+private struct OpenGitFolder {
+  let identity: GitIdentity
+  let root: FileHandle
+  let git: FileHandle
+}
+
 private enum GitFolders {
   static let limit = 8
   static let fileName = "git-projects.json"
 
-  static func load(_ folder: URL) throws -> [String] {
+  static func load(_ folder: URL) throws -> [GitFolder] {
     let file = folder.appendingPathComponent(fileName)
     let fd = open(file.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
     if fd < 0 && errno == ENOENT { return [] }
@@ -33,48 +70,73 @@ private enum GitFolders {
       (1...65536).contains(info.st_size),
       let data = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: 65536),
       data.count == info.st_size else { throw CocoaError(.fileReadCorruptFile) }
-    let paths = try JSONDecoder().decode([String].self, from: data)
+    let decoder = JSONDecoder()
+    let folders: [GitFolder]
+    if let legacy = try? decoder.decode([String].self, from: data) {
+      folders = legacy.map { GitFolder(path: $0, identity: nil) }
+    } else {
+      folders = try decoder.decode([GitFolder].self, from: data)
+    }
+    let paths = folders.map(\.path)
     guard paths.count <= limit, Set(paths).count == paths.count,
       paths.allSatisfy({ item in
         item.hasPrefix("/") && item != "/" && item.utf8.count <= 4096
           && !item.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
           && URL(fileURLWithPath: item, isDirectory: true).standardizedFileURL.path == item
       }) else { throw CocoaError(.fileReadCorruptFile) }
-    return paths
+    return folders
   }
 
-  static func save(_ paths: [String], in folder: URL) throws {
+  static func save(_ paths: [GitFolder], in folder: URL) throws {
     let data = try JSONEncoder().encode(paths)
     guard data.count <= 65536, paths.count <= limit else { throw CocoaError(.fileWriteUnknown) }
     try data.write(to: folder.appendingPathComponent(fileName), options: .atomic)
   }
 
-  // Resolve aliases at selection time, then reject any subsequently
-  // introduced redirect, including a symlinked .git directory.
-  static func valid(_ path: String) -> Bool {
+  // Hold both directory descriptors while Git runs. The Darwin object path
+  // names the selected .git even if a pathname changes during launch.
+  static func opened(_ path: String, expected: GitIdentity? = nil) -> OpenGitFolder? {
     let url = URL(fileURLWithPath: path, isDirectory: true)
     guard path != "/", path.hasPrefix("/"), path.utf8.count <= 4096,
       !path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
-      url.resolvingSymlinksInPath().path == path,
+      url.standardizedFileURL.path == path,
       (try? url.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal) == true
-    else { return false }
-    // Do not follow gitfiles into a different folder, submodules, object
-    // alternates or shallow histories that could give misleading totals.
-    for part in [".git", ".git/objects", ".git/refs", ".git/refs/heads"] {
+    else { return nil }
+    let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC
+    // Foundation can shorten /private/var to /var when resolving a picker
+    // URL. Expand only these system aliases before refusing every symlink.
+    let physical = path.hasPrefix("/var/") || path.hasPrefix("/tmp/") ? "/private" + path : path
+    let rootFD = open(physical, flags)
+    guard rootFD >= 0 else { return nil }
+    let root = FileHandle(fileDescriptor: rootFD, closeOnDealloc: true)
+    guard let rootID = GitDirectoryID(rootFD), expected == nil || expected?.root == rootID else { return nil }
+    let gitFD = openat(rootFD, ".git", flags)
+    guard gitFD >= 0 else { return nil }
+    let git = FileHandle(fileDescriptor: gitFD, closeOnDealloc: true)
+    guard let gitID = GitDirectoryID(gitFD), expected == nil || expected?.git == gitID else { return nil }
+    let check = open(gitID.objectPath, flags)
+    guard check >= 0 else { return nil }
+    defer { close(check) }
+    guard GitDirectoryID(check) == gitID else { return nil }
+    // Relative lookups reject redirects in intermediate directories too.
+    for part in ["objects", "refs", "refs/heads", "HEAD", "config"] {
       var info = stat()
-      guard lstat(path + "/" + part, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
-        info.st_uid == geteuid(), info.st_mode & 0o022 == 0 else { return false }
+      let kind = part == "HEAD" || part == "config" ? S_IFREG : S_IFDIR
+      guard fstatat(gitFD, part, &info, AT_SYMLINK_NOFOLLOW) == 0,
+        info.st_mode & S_IFMT == kind, info.st_uid == geteuid(),
+        info.st_mode & 0o022 == 0 else { return nil }
     }
-    for part in ["HEAD", "config"] {
+    for part in ["info", "objects/info"] {
       var info = stat()
-      guard lstat(path + "/.git/" + part, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-        info.st_uid == geteuid(), info.st_mode & 0o022 == 0 else { return false }
+      if fstatat(gitFD, part, &info, AT_SYMLINK_NOFOLLOW) == 0 {
+        guard info.st_mode & S_IFMT == S_IFDIR else { return nil }
+      } else if errno != ENOENT { return nil }
     }
     for part in ["commondir", "shallow", "objects/info/alternates", "info/grafts"] {
       var info = stat()
-      guard lstat(path + "/.git/" + part, &info) != 0 && errno == ENOENT else { return false }
+      guard fstatat(gitFD, part, &info, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT else { return nil }
     }
-    return true
+    return OpenGitFolder(identity: GitIdentity(root: rootID, git: gitID), root: root, git: git)
   }
 }
 
@@ -175,16 +237,19 @@ private enum GitReader {
     return result
   }
 
-  static func read(_ path: String, start: Int, end: Int, deadline: ContinuousClock.Instant,
+  static func read(_ folder: GitFolder, start: Int, end: Int, deadline: ContinuousClock.Instant,
                    permit: GitReadGate.Permit) -> [Int: Int]? {
-    guard permit.active, let tool, GitFolders.valid(path), ContinuousClock.now < deadline else { return nil }
-    let args = ["--no-pager", "--no-optional-locks", "--no-replace-objects", "--git-dir=" + path + "/.git",
+    guard permit.active, let identity = folder.identity, let tool,
+      let pinned = GitFolders.opened(folder.path, expected: identity),
+      ContinuousClock.now < deadline else { return nil }
+    defer { withExtendedLifetime(pinned) {} }
+    let args = ["--no-pager", "--no-optional-locks", "--no-replace-objects", "--git-dir=" + pinned.identity.git.objectPath,
                 "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
                 "-c", "log.showSignature=false", "-c", "gc.auto=0", "-c", "protocol.allow=never",
                 "-c", "credential.helper=", "-c", "core.askPass=/usr/bin/false",
                 "log", "--no-ext-diff", "--no-textconv", "--branches", "--no-notes", "--no-patch", "--no-show-signature", "--no-decorate",
                 "--no-color", "--format=%ct", "--max-count=\(maximum + 1)", "--since-as-filter=@\(start)", "--until=@\(end - 1)", "--"]
-    guard let data = run(tool, args, deadline: deadline, permit: permit), permit.active, ContinuousClock.now < deadline else { return nil }
+    guard let data = run(tool, args, deadline: deadline, permit: permit), permit.active, folder.authorized, ContinuousClock.now < deadline else { return nil }
     return parse(data, start: start, end: end)
   }
 }
@@ -211,18 +276,21 @@ private actor GitScan {
       from < to, to.timeIntervalSince(from) <= 32 * 86400,
       let paths = try? GitFolders.load(folder) else { return GitSummary(invalid: true) }
     let start = Int(ceil(from.timeIntervalSince1970)), end = Int(ceil(to.timeIntervalSince1970))
-    var summary = GitSummary(paths: paths)
+    var summary = GitSummary(paths: paths.map(\.path))
     let limit = ContinuousClock.now + .seconds(12)
     for path in paths {
       guard permit.active, ContinuousClock.now < limit,
         (try? GitFolders.load(folder)) == paths else { break }
       let deadline = min(limit, ContinuousClock.now + .seconds(4))
       if let counts = GitReader.read(path, start: start, end: end, deadline: deadline, permit: permit) {
-        summary.entries[path] = counts
+        summary.entries[path.path] = counts
       }
     }
     // Never return an in-flight read after a user forgets a repository.
     guard permit.active, (try? GitFolders.load(folder)) == paths else { return GitSummary(invalid: true) }
+    for item in paths where summary.entries[item.path] != nil && !item.authorized {
+      summary.entries[item.path] = nil
+    }
     return summary
   }
 }
@@ -238,6 +306,7 @@ private actor GitScan {
   private let folder: URL
   private let gate: GitReadGate
   private enum Removal { case all, one(String) }
+  private var deferredRefresh = false
   @Published private var pending: Removal?
   var needsRetry: Bool { pending != nil }
 
@@ -256,7 +325,7 @@ private actor GitScan {
     // Align the seven rolling 24-hour intervals to complete minutes.
     let now = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970 / 60) * 60)
     end = now
-    summary = GitSummary(paths: (try? GitFolders.load(folder)) ?? [])
+    summary = GitSummary(paths: (try? GitFolders.load(folder).map(\.path)) ?? [])
     let permit = gate.permit()
     reader = Task {
       let response = await GitScan.shared.scan(folder, from: now.addingTimeInterval(-7 * 86400), to: now, permit: permit)
@@ -265,37 +334,44 @@ private actor GitScan {
       busy = false
       if response.invalid { issue = "Couldn’t read git-projects.json. No settings were replaced." }
       else if response.counts.unavailable > 0 {
-        issue = "Some repositories couldn’t be read. Check folder access, local Git tools and history size."
+        issue = "Choose older or replaced folders again to allow access. For other errors, check Git tools and history size."
       }
     }
   }
 
-  func choose() {
+  func choose(again previous: String? = nil) {
     guard !needsRetry else { return }
     let picker = NSOpenPanel()
     picker.canChooseDirectories = true
     picker.canChooseFiles = false
     picker.resolvesAliases = false
     picker.allowsMultipleSelection = false
-    picker.prompt = "Add repository"
+    picker.prompt = previous == nil ? "Add repository" : "Confirm repository"
     picker.message = "Choose a local Git repository root you trust. Only commit times are counted."
     guard picker.runModal() == .OK, let url = picker.url else { return }
     let path = url.resolvingSymlinksInPath().path
-    guard GitFolders.valid(path) else {
+    guard previous == nil || path == previous else {
+      issue = "Choose the same path to confirm it. Use Forget and Add to change folders."
+      return
+    }
+    guard let identity = GitFolders.opened(path)?.identity else {
       issue = "Choose an owned, non-shallow repository root with a local .git directory. Linked worktrees aren’t supported."
       return
     }
-    guard let paths = try? GitFolders.load(folder) else { issue = "Saved list unavailable."; return }
-    // A case-insensitive volume may resolve two spellings to the same directory.
-    var candidate = stat()
-    guard lstat(path, &candidate) == 0 else { issue = "The chosen folder is unavailable."; return }
-    guard !paths.contains(where: { existing in
-      var item = stat()
-      return existing == path || (lstat(existing, &item) == 0
-        && item.st_dev == candidate.st_dev && item.st_ino == candidate.st_ino)
-    }) else { issue = "That folder is already selected."; return }
+    guard var paths = try? GitFolders.load(folder) else { issue = "Saved list unavailable."; return }
+    if let previous {
+      guard let index = paths.firstIndex(where: { $0.path == previous }) else {
+        issue = "Selection changed. Refresh and try again."
+        return
+      }
+      paths.remove(at: index)
+    }
+    guard !paths.contains(where: { $0.path == path || $0.identity?.root == identity.root }) else {
+      issue = "That folder is already selected."
+      return
+    }
     do {
-      try GitFolders.save(paths + [path], in: folder)
+      try GitFolders.save(paths + [GitFolder(path: path, identity: identity)], in: folder)
       gate.resume() // Invalidate scans of the previous selection on addition too.
       changed()
     } catch { issue = "Couldn’t save the repository list. Your previous choices are unchanged." }
@@ -324,21 +400,34 @@ private actor GitScan {
     retryStop()
   }
 
-  func retryStop() {
+  func retryStop(forQuit: Bool = false) {
     guard let pending else { return }
     do {
       // Re-read before retrying so we never restore a stale selection.
-      let next: [String]
+      let next: [GitFolder]
       switch pending {
       case .all: next = []
-      case .one(let path): next = try GitFolders.load(folder).filter { $0 != path }
+      case .one(let path): next = try GitFolders.load(folder).filter { $0.path != path }
       }
       try GitFolders.save(next, in: folder)
       self.pending = nil
+      if forQuit {
+        // Keep the gate closed through quit prompts. Opening it here
+        // could start Home, Timeline and scheduled report reads.
+        deferredRefresh = true
+        return
+      }
       gate.resume()
     } catch {
       issue = "All Git reads are paused for this session. Couldn’t save the removal. Retry before quitting or the previous selection may resume."
     }
+    if !forQuit { changed() }
+  }
+
+  func cancelQuit() {
+    guard deferredRefresh else { return }
+    deferredRefresh = false
+    gate.resume()
     changed()
   }
 }
@@ -399,7 +488,11 @@ private struct GitPanel: View {
       if !model.busy {
         if let data = model.summary.entries[path] {
           Text("\(data.values.reduce(0, +)) commits").monospacedDigit()
-        } else { Text("Unavailable").foregroundStyle(.orange) }
+        } else {
+          Text("Unavailable").foregroundStyle(.orange)
+          Button("Choose again…") { model.choose(again: path) }
+            .help("Confirm this folder and its Git directory before reading them again.")
+        }
       }
       Button("Forget") { model.forget(path) }.help("Stop reading this folder. Its files stay untouched.")
     }.padding(.vertical, 5)
@@ -444,7 +537,7 @@ private struct GitPanel: View {
           }
         }
       }
-      Text("Only folder paths are saved here. Timeline and reports can use Git counts. Reports may retain totals. No fetch or push. Forget leaves the folder untouched.")
+      Text("Folder paths and directory IDs are saved here. Timeline and reports can use Git counts. Reports may retain totals. No fetch or push. Forget leaves the folder untouched.")
         .foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
     }.padding(20)
   }
@@ -494,31 +587,48 @@ enum GitActivity {
       try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
       defer { try? FileManager.default.removeItem(at: root) }
       let selected = root.resolvingSymlinksInPath().path
-      try GitFolders.save([selected], in: root)
+      let file = root.appendingPathComponent(GitFolders.fileName)
+      try JSONEncoder().encode([selected]).write(to: file)
+      try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
       let restored = try GitFolders.load(root)
-      precondition(restored == [selected])
+      precondition(restored == [GitFolder(path: selected, identity: nil)])
       try GitFolders.save([], in: root)
       let empty = try GitFolders.load(root)
       precondition(empty.isEmpty)
-      let file = root.appendingPathComponent(GitFolders.fileName)
       try Data("bad".utf8).write(to: file)
       precondition((try? GitFolders.load(root)) == nil)
-      precondition(!GitFolders.valid(selected))
+      precondition(GitFolders.opened(selected) == nil)
       let repo = root.appendingPathComponent("fixture", isDirectory: true)
       let dotGit = repo.appendingPathComponent(".git", isDirectory: true)
       for dir in ["objects", "refs/heads"] {
         try FileManager.default.createDirectory(at: dotGit.appendingPathComponent(dir), withIntermediateDirectories: true)
       }
       for name in ["HEAD", "config"] { try Data().write(to: dotGit.appendingPathComponent(name)) }
-      precondition(GitFolders.valid(repo.resolvingSymlinksInPath().path))
+      let path = repo.resolvingSymlinksInPath().path
+      let fs = FileManager.default
+      try JSONEncoder().encode([path]).write(to: file)
+      let legacy = try GitFolders.load(root)
+      precondition(!legacy[0].authorized)
+      let pinned = GitFolder(path: path, identity: GitFolders.opened(path)?.identity)
+      try GitFolders.save([pinned], in: root)
+      let loaded = try GitFolders.load(root)
+      precondition(loaded == [pinned] && loaded[0].authorized)
+      let backup = root.appendingPathComponent("original")
+      for target in [dotGit, repo] {
+        try fs.moveItem(at: target, to: backup)
+        try fs.copyItem(at: backup, to: target)
+        precondition(GitFolders.opened(path) != nil && !loaded[0].authorized)
+        try fs.removeItem(at: target)
+        try fs.moveItem(at: backup, to: target)
+        precondition(loaded[0].authorized)
+      }
       try Data().write(to: dotGit.appendingPathComponent("shallow"))
-      precondition(!GitFolders.valid(repo.resolvingSymlinksInPath().path))
+      precondition(!pinned.authorized)
       let gate = GitReadGate()
       let model = GitSelection(folder: root, gate: gate)
-      let fs = FileManager.default
       let saved = root.appendingPathComponent("saved")
       for reset in [false, true] {
-        try GitFolders.save([selected, selected + "/other"], in: root)
+        try GitFolders.save(restored + [pinned], in: root)
         let original = gate.permit()
         model.refresh()
         precondition(model.busy && original.active)
@@ -535,9 +645,11 @@ enum GitActivity {
           try during.launch { preconditionFailure("Launched after opt-out") }
           preconditionFailure("Missing cancellation")
         } catch is CancellationError {}
-        model.retryStop()
+        model.retryStop(forQuit: true)
+        precondition(!model.needsRetry && !model.busy && !gate.permit().active)
+        model.cancelQuit()
         let remaining = try GitFolders.load(root)
-        precondition(remaining == (reset ? [] : [selected + "/other"]))
+        precondition(remaining == (reset ? [] : [pinned]))
         precondition(!model.needsRetry && gate.permit().active && !original.active && !during.active)
       }
       model.summary = GitSummary(entries: [selected: [1: 2]], paths: [selected])
@@ -549,4 +661,13 @@ enum GitActivity {
     print("Git activity passed local selection, invalid input, limits, time buckets and missing data checks.")
   }
   #endif
+}
+
+extension GitActivity {
+  @MainActor static func retryPendingOptOut() -> Bool {
+    if selection.needsRetry { selection.retryStop(forQuit: true) }
+    return selection.needsRetry
+  }
+
+  @MainActor static func cancelQuit() { selection.cancelQuit() }
 }

@@ -37,11 +37,13 @@ final class History: @unchecked Sendable {
   }
 
   enum Failure: LocalizedError {
-    case invalidRange, invalidRetention, storage, unavailable
+    case invalidRange, invalidRetention, invalidImport, importPaused, storage, unavailable
     var errorDescription: String? {
       switch self {
       case .invalidRange: return "Choose a range between one hour and 30 days."
       case .invalidRetention: return "Choose unlimited history or 30, 90 or 365 days."
+      case .invalidImport: return "Invalid hardware archive. No samples were imported."
+      case .importPaused: return "Check the clock and retention setting before importing."
       case .storage: return "Couldn’t access the private history database."
       case .unavailable: return "History could not be saved. Live readings are still available."
       }
@@ -118,11 +120,14 @@ final class History: @unchecked Sendable {
     }
   }
 
-  private func expire(_ db: OpaquePointer, now: Int) throws {
-    guard let saved = try policy(db) else { return }
-    let ticks = monotonic()
-    let current = Policy(days: saved.days, wall: now, uptime: ticks)
-    if !saved.stable(now: now, ticks: ticks) {
+  private func expire(_ db: OpaquePointer, saved: Policy, now: Int, ticks: Int) throws {
+    var current = Policy(days: saved.days, wall: now, uptime: ticks)
+    if saved.stable(now: now, ticks: ticks) {
+      // Never advance the expiry cutoff faster than elapsed monotonic time.
+      // Repeated small clock gains must accumulate against this trusted anchor.
+      let gain = max(0, (now - saved.wall) - (ticks - saved.uptime))
+      current = Policy(days: saved.days, wall: now - gain, uptime: ticks)
+    } else {
       // After a normal reboot the new uptime fits inside the wall-clock gap.
       // Require five stable minutes. Rollback and larger unexplained jumps
       // leave the trusted anchor untouched until correction or confirmation.
@@ -138,7 +143,7 @@ final class History: @unchecked Sendable {
       guard ticks - candidate.uptime >= 300 else { return }
     }
     restartCandidate = nil
-    let cutoff = now - saved.days * 86400
+    let cutoff = current.wall - saved.days * 86400
     try statement("""
       DELETE FROM samples WHERE minute IN (
         SELECT minute FROM samples WHERE minute <= ? AND "at" < ?
@@ -150,6 +155,166 @@ final class History: @unchecked Sendable {
       guard sqlite3_step(stmt) == SQLITE_DONE else { throw Failure.storage }
     }
     try savePolicy(current, db)
+  }
+
+  static var transferMetrics: [String] { metrics }
+  static let importLimit = 365 * 1440 + 1
+  private static let metricSlots = Dictionary(uniqueKeysWithValues:
+    metrics.enumerated().map { ($0.element, Int32($0.offset + 3)) })
+
+  struct ImportRow: Codable, Sendable {
+    let at: Int
+    let values: [String: Double]
+  }
+
+  static func validateImportRow(_ row: ImportRow, now: Int) throws {
+    guard row.at > 0, row.at <= now, !row.values.isEmpty, row.values.count <= metrics.count else {
+      throw Failure.invalidImport
+    }
+    for (key, value) in row.values {
+      guard metricSlots[key] != nil, value.isFinite, value >= 0 else { throw Failure.invalidImport }
+      let valid: Bool
+      switch key {
+      case "cpu", "user", "system", "gpu", "battery", "battery_health_pct",
+           "ram_pct", "disk_used", "ssd_life_remaining_pct":
+        valid = value <= 100
+      case "cpu_temp_c", "gpu_temp_c", "battery_temp_c", "ssd_temp_c":
+        valid = value <= 125
+      case "fan1_rpm", "fan2_rpm": valid = value <= 15_000
+      case "fan_count": valid = value <= 8 && value.rounded() == value
+      case "battery_cycle_count": valid = value <= Double(Int32.max) && value.rounded() == value
+      case "cores": valid = value >= 1 && value <= Double(Int32.max) && value.rounded() == value
+      case "uptime": valid = value <= Double(row.at) && value.rounded() == value
+      case "ssd_media_errors": valid = value <= Double(Int64.max) && value.rounded() == value
+      default: valid = value < 9_007_199_254_740_992
+      }
+      guard valid else { throw Failure.invalidImport }
+    }
+  }
+
+  // The caller holds the History lock, but the transfer callbacks use only a
+  // connection-private SQLite TEMP table. No external I/O holds a live transaction.
+  private func withoutHistoryLock(_ work: () throws -> Void) rethrows {
+    lock.unlock()
+    defer { lock.lock() }
+    try work()
+  }
+
+  private static let transferColumns = (["minute", "at"] + metrics).map(quoted).joined(separator: ",")
+  private static let stageSQL = """
+    CREATE TEMP TABLE staged (
+      minute INTEGER PRIMARY KEY, "at" INTEGER NOT NULL,
+      \(metrics.map { quoted($0) + " REAL" }.joined(separator: ","))
+    ) STRICT
+    """
+
+  /// Materialize just the requested period in one statement before external writes.
+  func exportSamples(from: Int, through: Int, visit: (ImportRow) throws -> Void) throws {
+    lock.lock()
+    defer { lock.unlock() }
+    guard from >= 0, through >= from, through <= clock(), through - from < 365 * 86400
+    else { throw Failure.invalidRange }
+    try database { db in
+      try execute(Self.stageSQL, db)
+      try statement("""
+        INSERT INTO temp.staged SELECT \(Self.transferColumns) FROM samples
+        WHERE minute BETWEEN ? AND ? AND "at" BETWEEN ? AND ?
+        """, db) { stmt in
+        sqlite3_bind_int64(stmt, 1, Int64(from / 60))
+        sqlite3_bind_int64(stmt, 2, Int64(through / 60))
+        sqlite3_bind_int64(stmt, 3, Int64(from))
+        sqlite3_bind_int64(stmt, 4, Int64(through))
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw Failure.storage }
+      }
+      try withoutHistoryLock {
+        try statement("SELECT * FROM temp.staged ORDER BY minute", db) { stmt in
+          while true {
+            try Task.checkCancellation()
+            switch sqlite3_step(stmt) {
+            case SQLITE_DONE: return
+            case SQLITE_ROW:
+              var values = [String: Double]()
+              for (i, key) in Self.metrics.enumerated() {
+                let slot = Int32(i + 2)
+                if sqlite3_column_type(stmt, slot) != SQLITE_NULL {
+                  values[key] = sqlite3_column_double(stmt, slot)
+                }
+              }
+              try visit(ImportRow(at: Int(sqlite3_column_int64(stmt, 1)), values: values))
+            default: throw Failure.storage
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /// Verify the entire stream in staging. Recheck retention and collisions inside
+  /// the final transaction so live samples received during preview always win.
+  func importSamples(_ stream: (_ add: (ImportRow) throws -> Void) throws -> Void) throws
+    -> (inserted: Int, existing: Int, expired: Int) {
+    lock.lock()
+    defer { lock.unlock() }
+    return try database { db in
+      try execute(Self.stageSQL, db)
+      let start = clock()
+      var total = 0, latest = 0
+      var failed = false
+      try withoutHistoryLock {
+        try statement("INSERT INTO temp.staged VALUES (\(Self.slots))", db) { stmt in
+          try stream { row in
+            // A caught row error must still prevent a partial archive from committing.
+            guard !failed else { throw Failure.invalidImport }
+            failed = true
+            try Task.checkCancellation()
+            try Self.validateImportRow(row, now: start)
+            let minute = row.at / 60
+            guard total < Self.importLimit, total == 0 || minute > latest / 60 else {
+              throw Failure.invalidImport
+            }
+            guard sqlite3_reset(stmt) == SQLITE_OK, sqlite3_clear_bindings(stmt) == SQLITE_OK,
+                  sqlite3_bind_int64(stmt, 1, Int64(minute)) == SQLITE_OK,
+                  sqlite3_bind_int64(stmt, 2, Int64(row.at)) == SQLITE_OK else { throw Failure.storage }
+            for (key, value) in row.values {
+              guard let slot = Self.metricSlots[key], sqlite3_bind_double(stmt, slot, value) == SQLITE_OK
+              else { throw Failure.storage }
+            }
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw Failure.storage }
+            latest = row.at
+            total += 1
+            failed = false
+          }
+        }
+      }
+      try Task.checkCancellation()
+      let now = clock()
+      guard total > 0, !failed, latest <= now else { throw Failure.invalidImport }
+      try execute("BEGIN IMMEDIATE", db)
+      var cutoff = 0, expired = 0
+      if let saved = try policy(db) {
+        guard saved.stable(now: now, ticks: monotonic()) else { throw Failure.importPaused }
+        cutoff = now - saved.days * 86400
+        try statement("SELECT count(*) FROM temp.staged WHERE minute <= ? AND \"at\" < ?", db) { stmt in
+          sqlite3_bind_int64(stmt, 1, Int64(cutoff / 60))
+          sqlite3_bind_int64(stmt, 2, Int64(cutoff))
+          guard sqlite3_step(stmt) == SQLITE_ROW else { throw Failure.storage }
+          expired = Int(sqlite3_column_int64(stmt, 0))
+        }
+      }
+      try statement("""
+        INSERT INTO samples (\(Self.transferColumns))
+        SELECT * FROM temp.staged WHERE minute >= ? AND "at" >= ?
+        ON CONFLICT(minute) DO NOTHING
+        """, db) { stmt in
+        sqlite3_bind_int64(stmt, 1, Int64(cutoff / 60))
+        sqlite3_bind_int64(stmt, 2, Int64(cutoff))
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw Failure.storage }
+      }
+      let inserted = Int(sqlite3_changes(db))
+      try Task.checkCancellation()
+      try execute("COMMIT", db)
+      return (inserted, total - inserted - expired, expired)
+    }
   }
 
   /// The initial reading may lack rate deltas or sensor data. Allow a more
@@ -178,7 +343,10 @@ final class History: @unchecked Sendable {
       try database { db in
         try execute("BEGIN IMMEDIATE", db)
         // Closing an uncommitted connection rolls the whole operation back.
-        try statement(Self.upsert, db) { stmt in
+        let saved = try policy(db)
+        let ticks = monotonic()
+        let paused = saved?.stable(now: now, ticks: ticks) == false
+        try statement(paused ? Self.insertMissing : Self.upsert, db) { stmt in
           sqlite3_bind_int64(stmt, 1, Int64(minute))
           sqlite3_bind_int64(stmt, 2, Int64(at))
           for (index, value) in values.enumerated() {
@@ -187,8 +355,8 @@ final class History: @unchecked Sendable {
           }
           guard sqlite3_step(stmt) == SQLITE_DONE else { throw Failure.storage }
         }
-        if sqlite3_changes(db) > 0, at <= now, now - at < 60 {
-          try expire(db, now: now)
+        if let saved, sqlite3_changes(db) > 0, at <= now, now - at < 60 {
+          try expire(db, saved: saved, now: now, ticks: ticks)
         }
         try execute("COMMIT", db)
       }
@@ -471,12 +639,13 @@ final class History: @unchecked Sendable {
         uptime INTEGER NOT NULL CHECK(uptime >= 0)
     ) STRICT
     """
+  private static let slots = Array(repeating: "?", count: metrics.count + 2).joined(separator: ",")
+  private static let insert = "INSERT INTO samples (\(transferColumns)) VALUES (\(slots))"
+  private static let insertMissing = insert + " ON CONFLICT(minute) DO NOTHING"
   private static let upsert: String = {
-    let fields = (["at"] + metrics).map(quoted)
-    let slots = Array(repeating: "?", count: fields.count + 1).joined(separator: ",")
-    let changes = fields.map { "\($0)=excluded.\($0)" }.joined(separator: ",")
+    let changes = (["at"] + metrics).map(quoted).map { "\($0)=excluded.\($0)" }.joined(separator: ",")
     return """
-      INSERT INTO samples (minute,\(fields.joined(separator: ","))) VALUES (\(slots))
+      \(insert)
       ON CONFLICT(minute) DO UPDATE SET \(changes)
       WHERE excluded."at" > samples."at"
       """

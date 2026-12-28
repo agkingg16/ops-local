@@ -56,9 +56,9 @@ if [[ "${1:-}" == --source ]]; then
     # Check the extracted tree itself. Compiling Sources/*.swift alone can
     # silently omit a feature that was left out of a Git archive.
     for path in LICENSE CONTRIBUTING.md SECURITY.md Info.plist README.md AI_SETUP.md CLAUDE_CODE.md NOTICE.md PRIVACY.md \
-        Sources/{main,Menu,Storage,ProfilePicker,Dashboard,DashboardPreferences,HomeHub,Widgets,AIWindow,SavedQuestions,ConversationArchive,LayoutTransfer}.swift \
+        Sources/{main,Menu,Storage,ProfilePicker,Dashboard,DashboardPreferences,HomeHub,Widgets,AIWindow,SavedQuestions,ConversationArchive,LayoutTransfer,HistoryTransfer}.swift \
         Sources/{BackgroundCollection,AppActivity,UsageMetadata,QuotaDashboard,DuetPanelReader,Connections}.swift \
-        Sources/{ClaudeStatus,Codex,GeminiStatus,AppUpdates,LiveStore,History,LocalChat,Sampler,Capacity}.swift \
+        Sources/{ClaudeStatus,Codex,GeminiStatus,GeminiSessions,AppUpdates,LiveStore,History,LocalChat,Sampler,Capacity}.swift \
         Sources/{WorkflowResults,ActivityTimeline,GitActivity,ScheduledReports,SensorProbe,HardwareAlerts,HardwareReport,Diagnostics}.swift \
         Sensors/{main.c,health.h} scripts/{Icon.swift,verify-preview.py} Tests/PreviewVerifierChecks.py \
         Tests/{ProfileChecks,AskChecks,ConnectionChecks,SensorProbeChecks,HistoryTests,LocalChatChecks}.swift \

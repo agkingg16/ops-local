@@ -597,3 +597,10 @@ extension WorkflowResults {
   }
 }
 #endif
+
+extension WorkflowResults {
+  @MainActor static func retryPendingOptOut() -> Bool {
+    if shared.needsRetry, shared.folder?.active != true { shared.save(shared.folder) }
+    return shared.needsRetry
+  }
+}

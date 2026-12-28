@@ -207,6 +207,9 @@ enum HistoryTests {
     precondition(month.preferredHours() == 1)
     print("Verified isolated 30-day range, gaps, weighted summaries and bounded chart points.")
     try checkRetention()
+    try checkClockDrift()
+    try checkImport()
+    try checkConcurrentTransfer()
     var info = stat()
     precondition(stat(folder.path, &info) == 0)
     let pinned = URL(fileURLWithPath: "/.vol/\(info.st_dev)/\(info.st_ino)", isDirectory: true)
@@ -349,5 +352,143 @@ enum HistoryTests {
     let disabled = try openHistory().retentionDays()
     precondition(disabled == 0)
     print("Verified opt-in expiry, upgrade, isolation, bounded atomic cleanup, clock jumps and reboot recovery.")
+  }
+
+  private static func checkImport() throws {
+    typealias Row = History.ImportRow
+    let folder = liveState.appendingPathComponent("imports")
+    let base = 1_800_000_030
+    var now = base
+    let h = History(directory: folder, monotonic: { 100 }, clock: { now })
+    let boundary = base - 30 * 86400
+    precondition(h.record(["at": base - 60, "cpu": 11]))
+    try h.setRetention(days: 30)
+    let rows = [
+      Row(at: boundary - 60, values: ["ram": 9]),
+      Row(at: boundary, values: ["cpu": 0, "ram": 8]),
+      Row(at: base - 59, values: ["cpu": 99]),
+      Row(at: base, values: ["gpu": 30]),
+    ]
+    let counts = try h.importSamples { add in try rows.forEach(add) }
+    precondition(counts == (2, 1, 1))
+    let again = try h.importSamples { add in try rows.forEach(add) }
+    precondition(again == (0, 3, 1))
+    func verify() throws {
+      let result = try h.rows(from: boundary - 60, through: base, keys: History.transferMetrics)
+      precondition(result.count == 3)
+      precondition(result[0]["at"] as? Int == boundary && result[0]["cpu"] as? Double == 0)
+      precondition(result[1]["cpu"] as? Double == 11 && result[1]["at"] as? Int == base - 60)
+      precondition(result[2]["gpu"] as? Double == 30 && result[2].count == 2)
+    }
+    try verify()
+    let valid = Row(at: base - 300, values: ["cpu": 45])
+    for invalid in [
+      Row(at: base + 1, values: ["cpu": 1]), Row(at: 0, values: ["ram": 2]),
+      Row(at: base - 299, values: ["cpu": 42]), Row(at: base - 360, values: ["cpu": 4]),
+      Row(at: base - 180, values: [:]), Row(at: base - 180, values: ["pid": 1]),
+      Row(at: base - 180, values: ["cpu": 101]), Row(at: base - 180, values: ["fan_count": 1.1]),
+      Row(at: base - 180, values: ["cpu": .nan]), Row(at: base - 180, values: ["ram": .infinity]),
+      Row(at: base - 180, values: ["read": -1]),
+    ] {
+      do {
+        _ = try h.importSamples { add in try add(valid); try? add(invalid) }
+        preconditionFailure("A caught row error allowed a partial import")
+      } catch History.Failure.invalidImport {}
+      try verify()
+    }
+    enum Changed: Error { case archive }
+    do {
+      _ = try h.importSamples { add in try add(valid); throw Changed.archive }
+      preconditionFailure("Stream verification failure did not roll back")
+    } catch Changed.archive {}
+    try verify()
+    var db: OpaquePointer?
+    precondition(sqlite3_open(folder.appendingPathComponent("history.sqlite3").path, &db) == SQLITE_OK)
+    let trigger = "CREATE TRIGGER fail BEFORE INSERT ON samples WHEN NEW.at = \(base - 180) BEGIN SELECT RAISE(ABORT,'fixture'); END"
+    precondition(sqlite3_exec(db, trigger, nil, nil, nil) == SQLITE_OK)
+    sqlite3_close(db)
+    do {
+      _ = try h.importSamples { add in
+        try add(valid)
+        try add(Row(at: base - 180, values: ["cpu": 33]))
+      }
+      preconditionFailure("SQLite failure did not roll back")
+    } catch History.Failure.storage {}
+    try verify()
+    now += 3600
+    do {
+      _ = try h.importSamples { add in try add(valid) }
+      preconditionFailure("Import allowed during retention clock anomaly")
+    } catch History.Failure.importPaused {}
+    try h.setRetention(days: 0)
+    let older = try h.importSamples { add in try add(rows[0]) }
+    precondition(older == (1, 0, 0))
+    print("Verified streamed import, no overwrites, retention, validation and rollback.")
+  }
+
+  private static func checkClockDrift() throws {
+    var now = 1_800_000_000, ticks = 400_000
+    let h = History(directory: liveState.appendingPathComponent("drift"),
+      monotonic: { ticks }, clock: { now })
+    try h.setRetention(days: 30)
+    precondition(h.record(["at": now, "cpu": 17]))
+    now += 180
+    ticks += 180
+    precondition(h.record(["at": now, "cpu": 42]))
+    now -= 170
+    ticks += 60
+    precondition(h.record(["at": now, "cpu": 55]))
+    let first = try h.rows(hours: 1)
+    precondition(first.first?["cpu"] as? Double == 17)
+    try h.wipe()
+    try h.setRetention(days: 30)
+    let epoch = now
+    precondition(h.record(["at": now, "cpu": 10]))
+    now += 30 * 86400 - 1200
+    ticks += 30 * 86400 - 1200
+    precondition(h.record(["at": now, "cpu": 20]))
+    for _ in 0..<8 {
+      now += 170
+      ticks += 60
+      precondition(h.record(["at": now, "cpu": 30]))
+    }
+    let paused = try h.retentionPaused()
+    let retained = try h.rows(from: epoch, through: epoch, keys: ["cpu"])
+    precondition(paused && retained.count == 1)
+    print("Verified rollback collision protection and cumulative clock drift.")
+  }
+
+  private static func checkConcurrentTransfer() throws {
+    let base = 1_800_000_030
+    let h = History(directory: liveState.appendingPathComponent("concurrent"), clock: { base })
+    let done = DispatchSemaphore(value: 0)
+    let result = try h.importSamples { add in
+      try add(.init(at: base - 31 * 86400, values: ["cpu": 42]))
+      try add(.init(at: base - 60, values: ["cpu": 13]))
+      DispatchQueue.global().async {
+        precondition(h.record(["at": base - 61, "cpu": 8]))
+        try! h.setRetention(days: 30)
+        done.signal()
+      }
+      precondition(done.wait(timeout: .now() + 3) == .success, "Import blocked recording")
+      try add(.init(at: base, values: ["gpu": 90]))
+    }
+    precondition(result == (1, 1, 1))
+    var snapshot: [History.ImportRow] = []
+    try h.exportSamples(from: base - 61, through: base) { row in
+      if snapshot.isEmpty {
+        DispatchQueue.global().async {
+          try! h.wipe()
+          done.signal()
+        }
+        precondition(done.wait(timeout: .now() + 3) == .success, "Export blocked wipe")
+      }
+      snapshot.append(row)
+    }
+    precondition(snapshot.count == 2 && snapshot[0].at == base - 61 && snapshot[1].at == base)
+    precondition(snapshot[0].values == ["cpu": 8] && snapshot[1].values == ["gpu": 90])
+    let cleared = try h.rows(hours: 1)
+    precondition(cleared.isEmpty)
+    print("Verified nonblocking transfer callbacks, concurrent policy and sample changes, and snapshot isolation.")
   }
 }
