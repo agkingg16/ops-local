@@ -630,13 +630,7 @@ private struct DashboardView: View {
               }
             }.panelStyle()
           }
-          HStack(spacing: 12) {
-            Button { preferences.show() } label: { Label("Customize", systemImage: "slider.horizontal.3") }
-            Button { Diagnostics.shared.show() } label: { Label("Diagnostics", systemImage: "stethoscope") }
-            Button { HardwareAlerts.shared.show() } label: { Label("Alerts", systemImage: "bell") }
-            Spacer()
-            Button { QuotaDashboard.show() } label: { Label("AI usage", systemImage: "chart.bar") }
-          }.controlSize(.small)
+          workspaceBar
           if diagnostics.writeFailed {
             Label("History isn’t saving. Live meters continue. Open Diagnostics for details.",
               systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
@@ -753,15 +747,43 @@ private struct DashboardView: View {
       Button("Cancel", role: .cancel) {}
       Button("Clear history", role: .destructive) {
         ReportWindow.clear()
+        ActivityTimeline.historyCleared()
+        ScheduledReports.hardwareCleared()
         model.load(clear: true)
       }
     } message: {
       Text(
-        "All saved measurements in this profile will be deleted. This can’t be undone. New readings will continue to be recorded."
+        "Saved hardware samples in this profile will be deleted. Saved reports and quota history are separate. This can’t be undone. New readings will continue."
       )
     }
     .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { _ in
       if activity != .inactive && !model.confirmWipe { model.load() }
+    }
+  }
+
+  private var workspaceBar: some View {
+    HStack(spacing: 8) {
+      Button { ActivityTimeline.show() } label: { Label("Timeline", systemImage: "clock") }
+        .keyboardShortcut("t", modifiers: [.command, .shift])
+      Button { GitActivity.show() } label: { Label("Git activity", systemImage: "arrow.triangle.branch") }
+      Button { ScheduledReports.show() } label: { Label("Reports", systemImage: "doc.text") }
+      Button { QuotaDashboard.show() } label: { Label("AI usage", systemImage: "chart.bar") }
+      Spacer(minLength: 6)
+      ViewThatFits(in: .horizontal) {
+        dashboardTools.fixedSize()
+        dashboardTools.labelStyle(.iconOnly).fixedSize()
+      }
+    }.controlSize(.small)
+  }
+
+  private var dashboardTools: some View {
+    HStack(spacing: 8) {
+      Button { preferences.show() } label: { Label("Customize", systemImage: "slider.horizontal.3") }
+        .help("Customize dashboard")
+      Button { Diagnostics.shared.show() } label: { Label("Diagnostics", systemImage: "stethoscope") }
+        .help("Live diagnostics")
+      Button { HardwareAlerts.shared.show() } label: { Label("Alerts", systemImage: "bell") }
+        .help("Hardware alerts")
     }
   }
 

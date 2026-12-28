@@ -236,6 +236,18 @@ private final class QuotaModel: ObservableObject {
     failed.insert(source)
   }
 
+  func timelinePeaks(from: Date, to: Date) -> [Int: [String: Double]]? {
+    guard settings.history, healthy, readable, from < to else { return nil }
+    var result: [Int: [String: Double]] = [:]
+    let cutoff = QuotaHistory.hour(Date()) - 720
+    for point in history.rows where point.limit == .week && point.at >= from && point.at < to
+      && QuotaHistory.hour(point.at) > cutoff && point.at <= Date() {
+      let minute = Int(point.at.timeIntervalSince1970) / 60
+      result[minute, default: [:]][point.provider.title] = point.percent
+    }
+    return result
+  }
+
   func advanceClock() { now = Date() }
 
   func tick() {
@@ -466,6 +478,12 @@ enum QuotaDashboard {
     expiry = wake
   }
 
+  // Return only recorded weekly peaks, never inferred provider activity.
+  static func peaks(from: Date, to: Date) -> [Int: [String: Double]]? {
+    guard let model else { return nil }
+    return model.timelinePeaks(from: from, to: to)
+  }
+
   static func start() {
     guard model == nil else { return }
     let state = QuotaModel(liveState)
@@ -563,10 +581,14 @@ enum QuotaDashboard {
     current.record(.codex, usage(0), at: date)
     precondition(current.latest(.codex)?.percent == 0)
     precondition(!fs.fileExists(atPath: file.path) && !current.settings.pill)
+    precondition(current.timelinePeaks(from: date, to: date.addingTimeInterval(1)) == nil)
     current.change { $0.history = true }
     current.record(.codex, usage(55), at: date)
     current.record(.codex, usage(30), at: date)
     precondition(current.history.rows.count == 1 && current.history.rows[0].percent == 55)
+    let peaks = current.timelinePeaks(from: date, to: date.addingTimeInterval(1))
+    precondition(peaks?[Int(date.timeIntervalSince1970) / 60]?["Codex"] == 55)
+    precondition(current.timelinePeaks(from: date.addingTimeInterval(-1), to: date)?.isEmpty == true)
     current.record(.gemini, usage(85, label: "Claude & GPT · Weekly"), at: date)
     current.record(.codex, usage(95, label: "private-identifier"), at: date)
     precondition(current.history.rows.count == 1)

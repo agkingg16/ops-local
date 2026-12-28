@@ -196,6 +196,9 @@ let appDelegate = LiveApp()
       Diagnostics.check()
       QuotaDashboard.test()
       AppUpdates.test()
+      GitActivity.test()
+      ActivityTimeline.test()
+      ScheduledReports.test()
     }
     exit(0)
   }

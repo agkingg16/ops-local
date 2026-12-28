@@ -4,6 +4,9 @@ Watch CPU, memory, storage, graphics, network and battery from your Mac’s menu
 
 **[Download Ops Local for Mac](https://github.com/agkingg16/ops-local/releases/download/v0.8.0/Ops-Local-0.8.0-arm64.zip)** · Apple silicon · macOS 14 or newer · [MIT](LICENSE)
 
+**0.9.0 local preview** · The public download above is 0.8.0. Build this
+checkout to try Timeline, Git activity and automatic profile reports.
+
 ## Install the Mac app
 
 1. Download **Ops-Local-0.8.0-arm64.zip** above, or find it in [Releases](https://github.com/agkingg16/ops-local/releases).
@@ -79,6 +82,53 @@ plotted average. Empty intervals indicate missing samples.
 Use the arrows above the graph to visit earlier or later periods with saved
 readings. The dates stay fixed as new samples arrive. Choose **Back to now**
 to resume following the latest readings.
+
+### Explore your timeline
+
+Select **Timeline** on the dashboard or right-click a meter. Pick a date
+to see a day by hour or seven days by day. Expand an interval to inspect
+readings and gaps. **Minutes** compares the saved sample count with the
+number of possible minute slots. Local calendar boundaries include short
+and long days when clocks change.
+
+Commit counts appear for folders you explicitly choose. If you opt into
+AI quota history, the timeline marks recorded hourly peaks of weekly
+limits. A peak is a point-in-time quota reading. Events in the same
+interval do not establish authorship or explain what caused a spike.
+
+### Connect local Git folders
+
+In **Git activity**, choose **Add repository** and select a trusted local
+repository root. Add up to eight per profile. The chart counts commits
+reachable from local branches in seven rolling 24-hour windows, through
+the last complete minute. All contributors and merges are included.
+A commit reachable from multiple branches in one checkout counts once.
+Separate clones count separately. The timeline uses local calendar dates,
+so its daily totals can differ.
+
+Git requires Apple Command Line Tools or Xcode in the standard location.
+Regular owned repositories are supported. Linked worktrees, shallow clones
+and repositories with object alternates are excluded. Unavailable, timed-out
+or oversized reads (over 50,000 commits per checkout per period) leave an
+incomplete result. The app never fetches or pushes. **Forget** removes
+the stored path without changing the repository.
+
+### Save automatic reports
+
+Open **Reports** to preview yesterday or the last Monday–Sunday week.
+Turn on **Daily** or **Weekly** to save completed periods automatically.
+**Include Git totals** is a separate choice. Each profile keeps up to
+30 daily and 12 weekly reports. They remain on this Mac.
+
+While the app runs it checks about every five minutes. At launch or when
+you enable a schedule, it catches up the most recent completed period
+only. Quit the app to stop checks. Optional login launch is available in
+the default profile. Reports don’t require a Codex task or an AI account.
+
+Saved reports are snapshots. **Open in Timeline** uses currently available
+history and selected folders for the same period in the same time zone.
+Changing the selection or clearing history can change that view. **Clear
+reports** removes snapshots and resets report scheduling for this profile.
 
 ### Set up your dashboard
 
@@ -219,7 +269,7 @@ without a Git checkout or a build. Obtain the verifier and the archive's
 SHA-256 sidecar through a trusted channel.
 
 ```sh
-python3 -B scripts/verify-preview.py Ops-Local-0.8.0-arm64-local.zip Ops-Local-0.8.0-arm64-local.zip.sha256
+python3 -B scripts/verify-preview.py Ops-Local-0.9.0-arm64-local.zip Ops-Local-0.9.0-arm64-local.zip.sha256
 ```
 
 It checks the archive entries and signatures before running the packaged

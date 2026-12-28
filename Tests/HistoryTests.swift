@@ -37,6 +37,16 @@ enum HistoryTests {
     precondition(startup.count == 1 && startup[0]["at"] as? Int == first)
     precondition(startup[0]["cpu"] as? Double == 0 && startup[0]["fan1_rpm"] as? Double == 0)
     precondition(startup[0]["ram"] as? Double == 21)
+    let exact = try history.rows(from: first, through: first, keys: ["cpu","unknown","top_ram"])
+    precondition(exact.count == 1 && exact[0].count == 2 && exact[0]["cpu"] as? Double == 0)
+    let later = try history.rows(from: first + 1, through: now, keys: ["cpu"])
+    precondition(later.isEmpty)
+    for (start, end) in [(first + 1, first), (-1, first), (first, now + 1), (now - 31*86400, now)] {
+      precondition((try? history.rows(from: start, through: end, keys: ["cpu"])) == nil)
+    }
+    let dst = try history.rows(from: now - 25 * 3600, through: now, keys: ["ram"])
+    precondition(dst.count == 1 && dst[0]["ram"] as? Double == 21)
+    print("Exact time windows checked for inclusivity, projection, limits and a 25-hour day")
     // Exercise an upgrade from the original schema without rewriting old samples.
     var legacy: OpaquePointer?
     precondition(sqlite3_open(path.path, &legacy) == SQLITE_OK)

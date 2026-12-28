@@ -279,6 +279,9 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     NSApp.setActivationPolicy(.accessory)
     MainActor.assumeIsolated {
       QuotaDashboard.start()
+      ScheduledReports.start()
+      NotificationCenter.default.addObserver(self, selector: #selector(gitSelectionChanged(_:)),
+        name: Notification.Name("opsLocalGitSelectionChanged"), object: nil)
       AppUpdates.shared.start()
     }
     meters.didChange = { [weak self] in
@@ -436,7 +439,10 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let open = NSMenuItem(title: "Open dashboard", action: #selector(openStats), keyEquivalent: "")
     open.target = self
     menu.addItem(open)
-    for (name, action) in [("Customize dashboard…", #selector(customizeDashboard)),
+    for (name, action) in [("Timeline…", #selector(timelineWindow)),
+                           ("Git activity…", #selector(gitWindow)),
+                           ("Reports…", #selector(reportsWindow)),
+                           ("Customize dashboard…", #selector(customizeDashboard)),
                            ("Diagnostics…", #selector(diagnosticsWindow)),
                            ("Hardware alerts…", #selector(alertWindow)),
                            ("AI usage…", #selector(quotaWindow)),
@@ -459,6 +465,12 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     menu.popUp(
       positioning: nil,
       at: NSPoint(x: 0, y: sender.isFlipped ? sender.bounds.maxY : sender.bounds.minY), in: sender)
+  }
+  @objc private func timelineWindow() { MainActor.assumeIsolated { ActivityTimeline.show() } }
+  @objc private func gitWindow() { MainActor.assumeIsolated { GitActivity.show() } }
+  @objc private func reportsWindow() { MainActor.assumeIsolated { ScheduledReports.show() } }
+  @objc private func gitSelectionChanged(_ note: Notification) {
+    Task { @MainActor in ActivityTimeline.historyCleared() }
   }
   @objc private func customizeDashboard() { MainActor.assumeIsolated { DashboardPreferences.shared.show() } }
   @objc private func diagnosticsWindow() { MainActor.assumeIsolated { Diagnostics.shared.show() } }

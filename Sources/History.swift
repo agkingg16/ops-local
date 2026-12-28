@@ -195,7 +195,21 @@ final class History: @unchecked Sendable {
     return rows
   }
 
+  /// Exact inclusive seconds for date-based timelines and reports.
+  /// The caller computes calendar boundaries, including daylight-saving shifts.
+  func rows(from: Int, through: Int, keys: [String]) throws -> [Fields] {
+    guard from >= 0, through >= from, through - from < 31 * 86400 else {
+      throw Failure.invalidRange
+    }
+    var output: [Fields] = []
+    try eachRow(hours: 1, keys: keys, through: through, exactStart: from) { row, _ in
+      output.append(row)
+    }
+    return output
+  }
+
   private func eachRow(hours: Int, keys: [String]?, through: Int? = nil,
+                       exactStart: Int? = nil,
                        onEarlier: ((Int) -> Void)? = nil,
                        onBaseline: ((Int, [String: Baseline]) -> Void)? = nil,
                        visit: (Fields, Int) -> Void) throws {
@@ -204,7 +218,7 @@ final class History: @unchecked Sendable {
     let columns = (["at"] + selected).map(Self.quoted).joined(separator: ",")
     let query = """
       SELECT \(columns) FROM samples
-      WHERE minute >= ? AND "at" >= ? AND "at" <= ? ORDER BY minute
+      WHERE minute >= ? AND "at" >= ? AND "at" <= ? AND minute <= ? ORDER BY minute
       """
     lock.lock()
     defer { lock.unlock() }
@@ -214,7 +228,7 @@ final class History: @unchecked Sendable {
     let span = hours * 3600
     // Existing current-window queries include both endpoints. Earlier pages
     // exclude the next page's first second, so touching windows never overlap.
-    let start = end - span + (through == nil ? 0 : 1)
+    let start = exactStart ?? (end - span + (through == nil ? 0 : 1))
     return try database { db in
       if let onEarlier, start > 0 {
         // Seek by the integer primary key, skipping entirely empty intervals.
@@ -269,6 +283,7 @@ final class History: @unchecked Sendable {
         sqlite3_bind_int64(stmt, 1, Int64(start / 60))
         sqlite3_bind_int64(stmt, 2, Int64(start))
         sqlite3_bind_int64(stmt, 3, Int64(end))
+        sqlite3_bind_int64(stmt, 4, Int64(end / 60))
         while true {
           switch sqlite3_step(stmt) {
           case SQLITE_ROW:

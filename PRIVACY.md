@@ -52,6 +52,22 @@ window placement and the optional login item.
   the network request. No profile, prompts or readings are sent. Downloads
   require your action in the browser. Installation is manual.
 
+## Timeline, Git and automatic reports
+
+- Timeline combines the selected profile’s hardware samples with optional
+  local Git counts and saved weekly quota peaks. It keeps no separate log.
+- Git starts with no folders selected. `git-projects.json` stores absolute
+  paths, which can contain your username. Ops Local asks local Git for
+  commit timestamps and counts them in memory. No commit subjects, authors,
+  file diffs or repository credentials are stored. Opening Timeline or Git
+  activity can read these folders. Reports only do so with Git totals enabled.
+- `reports.json` holds your choices, period boundaries, time zone, numeric
+  hardware summaries and optional aggregate commit and repository counts.
+  It excludes folder names and account identifiers. Reports are off by
+  default, stay on your Mac and are never emailed. Previews are temporary.
+  Saved snapshots survive forgetting a repository and clearing hardware
+  history. **Clear reports** removes reports and resets the schedule.
+
 ## Hardware reports
 
 The app only writes a CSV when you choose **Save CSV** and a destination.
