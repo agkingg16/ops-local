@@ -23,7 +23,8 @@ import AppKit
     let midnight = calendar.startOfDay(for: date)
     guard week else { return midnight }
     let offset = (calendar.component(.weekday, from: midnight) + 5) % 7
-    return calendar.date(byAdding: .day, value: -offset, to: midnight) ?? midnight
+    let monday = calendar.date(byAdding: .day, value: -offset, to: midnight) ?? midnight
+    return calendar.startOfDay(for: monday)
   }
   private var from: Date { Self.start(now, week: week) }
   private static func words(_ query: String) -> [Substring] {
@@ -47,7 +48,7 @@ import AppKit
   private func readSessions() {
     guard !hidden.contains("AI sessions") else { sessionLines = []; return }
     let end = Date()
-    var lines = UsageMetadata.overview(from: from, to: end).map(usage)
+    var lines = UsageMetadata.overview(from: from, to: end).map(Self.usage)
     if let gemini = GeminiSessions.summary(from: from, to: end) { lines.append(gemini) }
     sessionLines = lines
   }
@@ -102,12 +103,16 @@ import AppKit
     let selected = git.repositories == 1 ? "1 repository" : "\(git.repositories) repositories"
     return selected + (git.complete ? "" : " · \(git.unavailable) unavailable")
   }
-  private func usage(_ value: UsageMetadataSummary) -> String {
-    guard value.updated != nil else { return value.provider + " · " + (value.status ?? "Waiting for a scan") }
+  private static func usage(_ value: UsageMetadataSummary) -> String {
+    if let status = value.status { return value.provider + " · " + status }
+    guard value.updated != nil else { return value.provider + " · Waiting for a scan" }
     var line = value.provider + " · "
     if value.events == 0 { line += "No matching events" }
     else {
-      line += value.sessions == 1 ? "1 session" : "\(value.sessions.formatted()) sessions"
+      if value.sessions == 0 { line += "Session count unavailable" }
+      else if value.unidentifiedEvents > 0 {
+        line += value.sessions == 1 ? "1 identified session" : "\(value.sessions.formatted()) identified sessions"
+      } else { line += value.sessions == 1 ? "1 session" : "\(value.sessions.formatted()) sessions" }
       if value.incomplete < value.events { line += " · \(value.tokens.formatted()) tokens" }
       if let price = value.estimate {
         line += " · " + price.formatted(.currency(code: "USD")) + " est. (\(value.priced)/\(value.events))"
@@ -142,6 +147,12 @@ import AppKit
     }
   }
 
+  private static func workflowDetail(_ runs: WorkflowCoverage) -> String {
+    var detail = runs.dated == 0 ? "No confirmed runs in this period" : "\(runs.unknown) unknown"
+    if runs.rejected > 0 { detail += " · \(runs.rejected) rejected across the folder (date unknown)" }
+    return detail
+  }
+
   private var visible: [String] { names.filter { !hidden.contains($0) } }
 
   private var searchPrompt: String {
@@ -166,8 +177,8 @@ import AppKit
     let openGemini = Self.words(query).contains("gemini")
     let quotas = readings
     let time = hidden.contains("App activity") ? nil : AppActivity.summary(from: from, to: activityEnd)
-    let runs = hidden.contains("Workflow results") ? nil : WorkflowResults.summary(from: from, to: activityEnd)
-    let outcomes = runs.map { "\($0.unknown) unknown" }
+    let runs = hidden.contains("Workflow results") ? nil : WorkflowResults.coverage(from: from, to: activityEnd)
+    let outcomes = runs.map(Self.workflowDetail)
     let appStatus = hidden.contains("App activity") ? "" : AppActivity.healthSummary()
     let workflowStatus = hidden.contains("Workflow results") ? "" : WorkflowResults.healthSummary()
     let apps = time.map {
@@ -196,7 +207,7 @@ import AppKit
              setup: "Choose apps to track time", empty: "No time recorded in this period"),
            open: { AppActivity.show() }),
       Tile(id: "Workflow results", icon: "checklist", keywords: "builds tests automations jobs passed failed unknown",
-           value: runs.map { "\($0.passed) passed · \($0.failed) failed" },
+           value: runs.flatMap { $0.dated > 0 ? "\($0.passed) passed · \($0.failed) failed" : nil },
            detail: outcomes ?? Self.sourceMessage(workflowStatus,
              setup: "Choose a results folder", empty: "No confirmed runs in this period"),
            open: { WorkflowResults.show() }),
@@ -347,6 +358,8 @@ import AppKit
     .onChange(of: week) { refresh() }
     .onChange(of: hidden) { refresh() }
     .onChange(of: active) { if active != .inactive { refresh() } }
+    .onReceive(NotificationCenter.default.publisher(for: Notification.Name("opsLocalHardwareWipeFinished"))) { _ in refresh() }
+    .onReceive(NotificationCenter.default.publisher(for: Notification.Name("opsLocalHardwareImported"))) { _ in refresh() }
     .onReceive(NotificationCenter.default.publisher(for: Notification.Name("opsLocalGitSelectionChanged"))) { _ in refresh() }
     .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { _ in
       if active != .inactive { refresh() }
@@ -359,6 +372,20 @@ import AppKit
     let sunday = cal.date(from: DateComponents(year: 2026, month: 3, day: 8, hour: 14))!
     precondition(cal.component(.day, from: start(sunday, week: true, calendar: cal)) == 2)
     precondition(cal.component(.hour, from: start(sunday, week: false, calendar: cal)) == 0)
+    cal.timeZone = TimeZone(identifier: "America/Santiago")!
+    let gap = cal.date(from: DateComponents(year: 2026, month: 9, day: 6, hour: 12))!
+    precondition(cal.component(.hour, from: start(gap, week: false, calendar: cal)) == 1)
+    precondition(cal.component(.hour, from: start(gap, week: true, calendar: cal)) == 0)
+    var missing = UsageMetadataSummary(provider: "Test", events: 2, unidentifiedEvents: 1, updated: gap)
+    precondition(usage(missing).contains("Session count unavailable"))
+    missing.sessions = 1
+    precondition(usage(missing).contains("1 identified session"))
+    for status in ["Scan stale", "Scanning", "Unreadable records"] {
+      missing.status = status
+      precondition(usage(missing) == "Test · " + status)
+    }
+    let damaged = WorkflowCoverage(passed: 1, failed: 0, unknown: 1, rejected: 2)
+    precondition(workflowDetail(damaged).contains("1 unknown · 2 rejected"))
     precondition(matches("Git commits", "How many commits today?"))
     precondition(!matches("Git commits", "tokens"))
     precondition(matches("Mac CPU", "How much CPU did my Mac use today?"))

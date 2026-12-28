@@ -204,6 +204,7 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
   // Shortcuts only apply to this popover. Never intercept typing in other apps.
   func popoverDidShow(_ notification: Notification) {
+    updateProcessDemand(visible: true)
     controller.view.window?.makeFirstResponder(tabs)
     if let keyboard { NSEvent.removeMonitor(keyboard) }
     keyboard = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -251,6 +252,9 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
   }
   func popoverDidClose(_ notification: Notification) {
+    updateProcessDemand(visible: false)
+    detail.data = samples
+    detail.update()
     if let keyboard {
       NSEvent.removeMonitor(keyboard)
       self.keyboard = nil
@@ -390,7 +394,14 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     refreshItems()
     if popover.isShown { refreshPanel() }
   }
+  private func updateProcessDemand(visible: Bool) {
+    let tab = Widget(rawValue: tabs.selectedSegment) ?? .cpu
+    let enabled = visible && (tab == .cpu || tab == .ram)
+    store.setProcessDemand(enabled)
+    if !enabled { samples = LiveStore.withoutRankings(samples) }
+  }
   private func refreshPanel() {
+    updateProcessDemand(visible: popover.isShown)
     detail.widget = Widget(rawValue: tabs.selectedSegment) ?? .cpu
     tabs.setAccessibilityLabel("Resource details · " + detail.widget.title)
     detail.data = samples
@@ -615,6 +626,10 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
   }
   #if OPS_TEST
     func testLayout() {
+      Sampler.testProcessDemand()
+      let stale: Fields = ["top_cpu": [["name": "Synthetic"]], "top_ram": [Fields](), "cpu": 12]
+      let filtered = LiveStore.withoutRankings(stale)
+      precondition(filtered.count == 1 && filtered["cpu"] as? Int == 12)
       buildPanel()
       precondition(!Self.current([:], at: 100))
       precondition(!Self.current(["at": 101], at: 100))

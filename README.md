@@ -239,8 +239,12 @@ On first launch, **Quick start** lets you choose what appears in the menu bar.
 
 Choose any combination of the eight meters. Keep at least one so you can
 reopen the dashboard. Changes take effect immediately and stay in this
-profile. **Done** closes the guide. Reopen it from the dashboard’s ellipsis
-menu. Click a meter to inspect it, then choose **Open dashboard** for history.
+profile. Choose **Done** to mark setup complete. If Quick Start cannot
+save that choice, check write access to the profile and click **Done**
+again. To reopen the guide manually, choose **Quick start** from the
+dashboard’s ellipsis menu.
+
+Click a meter to inspect it, then choose **Open dashboard** for history.
 Right-click a meter to adjust the menu bar, enable Open at Login in the
 default profile, or quit.
 
@@ -332,10 +336,13 @@ or oversized reads (over 50,000 commits per checkout per period) leave an
 incomplete result. The app never fetches or pushes. **Forget** removes
 the stored selection without changing the repository.
 
-If an older selection shows **Unavailable**, or you replaced the checkout
-or its `.git` folder, verify that you trust the current repository. Click
-**Choose again…**, select the same path and click **Confirm repository**.
-For a new location, use **Forget** and then **Add repository…**.
+Ops Local checks the identity of both the repository root and its `.git`
+directory before and after reading commits. If an older selection shows
+**Unavailable**, or either directory was replaced, first check that you
+trust the current repository. Click **Choose again…**, select the same
+path and click **Confirm repository**. For a new location, use **Forget**
+and then **Add repository…**. After installing the Git tools or fixing a
+temporary access problem, click **Refresh** to retry the read manually.
 
 ### Save automatic reports
 
@@ -344,10 +351,23 @@ Turn on **Daily** or **Weekly** to save completed periods automatically.
 **Include Git totals** is a separate choice. Each profile keeps up to
 30 daily and 12 weekly reports. They remain on this Mac.
 
-While the app runs it checks about every five minutes. At launch or when
-you enable a schedule, it catches up the most recent completed period
-only. Quit the app to stop checks. Optional login launch is available in
-the default profile. Reports don’t require a Codex task or an AI account.
+While running, Ops Local checks each enabled schedule about every five
+minutes. It considers only the most recent completed day or week, even
+after a long break. **Empty periods are skipped.** A new snapshot needs
+at least one hardware sample or, with Git totals enabled, at least one
+confirmed commit. A measured zero such as 0% CPU counts as a sample.
+
+You can preview an empty period manually. Importing hardware history
+triggers another check of the latest completed periods. If selected Git
+folders returned zero commits and there were no hardware samples, Ops
+Local can check that empty period again after an hour.
+
+If the daily or weekly list is full, a new snapshot can replace the oldest
+only if its period ends later than the newest saved period. Otherwise,
+saving for that schedule pauses to protect newer reports. Check your Mac’s
+clock and time zone. Saving resumes
+when a newer period qualifies. You can still preview reports during this
+pause. Quit the profile to stop checks.
 
 **Preview yesterday** and **Preview last week** compare hardware means
 with the immediately preceding day or Monday–Sunday week in local history.

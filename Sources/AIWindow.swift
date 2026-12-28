@@ -128,13 +128,14 @@ enum AskRequest {
 @MainActor
 enum AIWindow {
   private static var window: NSWindow?
-  private static var sample: AskReading?
+  private static var sample: (cpu: Double?, ram: Double?, at: Date)?
   static func update(cpu: Double?, ram: Double?, measuredAt: Double) {
-    sample = AskRequest.snapshot(cpu: cpu, ram: ram).map { AskReading(at: Date(timeIntervalSince1970: measuredAt), text: $0) }
+    sample = (cpu, ram, Date(timeIntervalSince1970: measuredAt))
   }
   static var snapshot: AskReading? {
-    guard let sample, sample.current(at: .now) else { return nil }
-    return sample
+    guard let sample, (0..<30).contains(Date.now.timeIntervalSince(sample.at)),
+      let text = AskRequest.snapshot(cpu: sample.cpu, ram: sample.ram) else { return nil }
+    return AskReading(at: sample.at, text: text)
   }
 
   static func show() {

@@ -37,7 +37,7 @@ profile and the default profile keeps its own snapshot. Copy a new setting if
 you move the app or want Claude Code to send its status to a different profile.
 
 Start a new Claude Code session. After your next ordinary response, the status
-line should show any available quota percentages. In the 0.10.0 local preview,
+line should show any available quota percentages. In the 0.10.1 local preview,
 right-click a meter, open **Automatic checks…** and enable **Claude** in the
 same profile. This reads the snapshot immediately and at your chosen interval.
 Open **AI usage** to inspect a reported window. The 0.8.0 download uses the

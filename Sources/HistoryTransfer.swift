@@ -151,6 +151,9 @@ private enum HistoryFile {
       // Revalidate while staging. Any mismatch prevents the final merge.
       guard try read(url, add: add) == preview else { throw Failure.changed }
     }
+    if result.inserted > 0 {
+      NotificationCenter.default.post(name: Notification.Name("opsLocalHardwareImported"), object: history)
+    }
     return "Added \(result.inserted) · Already present \(result.existing) · Outside retention \(result.expired)"
   }
 }

@@ -564,14 +564,26 @@ private enum DashboardSection: Hashable {
 
   func load(clear: Bool = false) {
     guard !pending else { return }
-    if clear { pageEnds.removeAll() }
+    if clear {
+      pageEnds.removeAll()
+      ScheduledReports.beginClear()
+    }
     let through = pageEnds.last
     pending = true
     failure = nil
     let range = hours
     dbQueue.async { [history] in
       do {
-        if clear { try history.wipe() }
+        if clear {
+          defer {
+            DispatchQueue.main.async {
+              ScheduledReports.endClear()
+              ActivityTimeline.historyCleared()
+              NotificationCenter.default.post(name: Notification.Name("opsLocalHardwareWipeFinished"), object: nil)
+            }
+          }
+          try history.wipe()
+        }
         let keys = Widget.allCases.map { metric in
           metric == .ram ? "ram_adjusted" : metric == .ssd ? "disk_available" : metric.route
         }
@@ -762,7 +774,7 @@ private struct DashboardView: View {
                   .accessibilityLabel("Finish Quick Start")
                   .help("Reopen Quick Start from the options menu")
               }
-              Text("Hardware monitoring works offline and continues when you close this window. Choose how long to keep local hardware history in the options menu (…). AI is optional.")
+              Text("Hardware monitoring continues offline when you close this window. AI is optional. Use the options menu (…) for layouts, Gemini CLI sessions and hardware history backups or retention.")
                 .fixedSize(horizontal: false, vertical: true)
               DisclosureGroup("Choose menu bar meters") {
                 MeterPicker(meters: model.meters).padding(.top, 5)
@@ -929,7 +941,6 @@ private struct DashboardView: View {
       Button("Clear history", role: .destructive) {
         ReportWindow.clear()
         ActivityTimeline.historyCleared()
-        ScheduledReports.hardwareCleared()
         model.load(clear: true)
       }
     } message: {
@@ -1069,21 +1080,29 @@ private struct DashboardView: View {
       }
       Menu {
         Button("Quick start", action: model.reopenQuickStart)
-        Button("Privacy guide", action: openPrivacyGuide)
+        Button("Dashboard layouts…") { LayoutTransfer.show() }
+        Divider()
+        Button("Session activity…") { UsageMetadata.show() }
+        Button("Gemini CLI sessions…") { GeminiSessions.show() }
+        Divider()
         retentionMenu
-        Button("Software updates…") { AppUpdates.shared.show() }
+        Button("Transfer hardware history…") { HistoryTransfer.show() }
+          .help("Export a backup of hardware readings or preview a file to import missing minutes")
         if !model.home {
-          Divider()
           Button("Hardware report…") {
             ReportWindow.show(model.chart, selection: model.meters.visible)
           }.disabled(model.pending || model.chart.sampleCount == 0 || model.failure != nil)
           Button("Clear history…", role: .destructive) { model.confirmWipe = true }
             .disabled(model.pending)
         }
+        Divider()
+        Button("Privacy guide", action: openPrivacyGuide)
+        Button("Software updates…") { AppUpdates.shared.show() }
       } label: {
         Label(model.home ? "Dashboard options" : "History options", systemImage: "ellipsis.circle")
       }.menuStyle(.borderlessButton).menuIndicator(.hidden).labelStyle(.iconOnly).fixedSize()
-        .help("Dashboard options, Quick Start and privacy")
+        .help("Quick Start, dashboard layouts, AI sessions, hardware history and privacy")
+        .accessibilityHint("Includes layouts, Gemini CLI sessions, and hardware history export and import")
     }
     .padding(.horizontal, 22)
     .padding(.top, 22)

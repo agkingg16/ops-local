@@ -175,6 +175,18 @@ enum AskChecks {
     precondition(AskRequest.snapshot(cpu: 25, ram: .infinity) == nil)
     precondition(AskRequest.snapshot(cpu: 101, ram: 9) == nil)
     let sample = AskRequest.snapshot(cpu: 25.5, ram: 9.5)
+    await MainActor.run {
+      let now = Date.now.timeIntervalSince1970
+      AIWindow.update(cpu: 25.5, ram: 9.5, measuredAt: now)
+      let frozen = AIWindow.snapshot
+      precondition(frozen?.text == sample)
+      AIWindow.update(cpu: nil, ram: 9.5, measuredAt: now)
+      precondition(AIWindow.snapshot == nil && frozen?.text == sample)
+      for time in [now - 31, now + 300] {
+        AIWindow.update(cpu: 25.5, ram: 9.5, measuredAt: time)
+        precondition(AIWindow.snapshot == nil)
+      }
+    }
     let reading = AskReading(at: Date(timeIntervalSince1970: 100), text: sample!)
     precondition(reading.current(at: Date(timeIntervalSince1970: 129)))
     precondition(!reading.current(at: Date(timeIntervalSince1970: 130)))

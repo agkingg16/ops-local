@@ -30,19 +30,33 @@ private struct WorkflowRun: Decodable, Identifiable, Sendable {
   }
 }
 
+struct WorkflowCoverage: Sendable {
+  let passed, failed, unknown, rejected: Int
+  var dated: Int { passed + failed + unknown }
+}
+
 private struct WorkflowScan: Sendable {
   let runs: [WorkflowRun]
   let rejected: Int
   let checked: Date
-  func summary(from: Date, to: Date) -> (passed: Int, failed: Int, unknown: Int)? {
+  func coverage(from: Date, to: Date) -> WorkflowCoverage? {
     guard from < to else { return nil }
-    let included = runs.filter { from <= $0.finished && $0.finished < to }
-    guard !included.isEmpty else { return nil }
-    let passed = included.filter { $0.outcome == .passed }.count
-    let failed = included.filter { $0.outcome == .failed }.count
-    // A rejected file has no trustworthy date. Avoid implying that a period
-    // is complete when a failed run might be hidden by a damaged document.
-    return (passed, failed, included.count - passed - failed + rejected)
+    var passed = 0, failed = 0, unknown = 0
+    for run in runs where from <= run.finished && run.finished < to {
+      switch run.outcome {
+      case .passed: passed += 1
+      case .failed: failed += 1
+      case .partial, .unknown: unknown += 1
+      }
+    }
+    guard passed + failed + unknown + rejected > 0 else { return nil }
+    return WorkflowCoverage(passed: passed, failed: failed, unknown: unknown, rejected: rejected)
+  }
+
+  func summary(from: Date, to: Date) -> (passed: Int, failed: Int, unknown: Int)? {
+    // Timeline uses the third field only to flag incomplete coverage.
+    guard let counts = coverage(from: from, to: to), counts.dated > 0 else { return nil }
+    return (counts.passed, counts.failed, counts.unknown + counts.rejected)
   }
 }
 
@@ -198,6 +212,10 @@ private struct WorkflowFolder: Codable, Sendable {
     }
     if current.runs.count == 1 { return "Checked · 1 result" }
     return current.runs.isEmpty ? "Checked · no results" : "Checked · \(current.runs.count) results"
+  }
+
+  static func coverage(from: Date, to: Date) -> WorkflowCoverage? {
+    shared.current(at: Date())?.coverage(from: from, to: to)
   }
 
   static func summary(from: Date, to: Date) -> (passed: Int, failed: Int, unknown: Int)? {
@@ -532,6 +550,11 @@ extension WorkflowResults {
       let damaged = try selection.scan(now: now)
       let incomplete = damaged.summary(from: .distantPast, to: now)!
       precondition(incomplete.passed == 0 && incomplete.failed == 1 && incomplete.unknown == 3)
+      let dated = damaged.coverage(from: .distantPast, to: now)!
+      precondition(dated.unknown == 1 && dated.rejected == 2 && dated.dated == 2)
+      let undated = damaged.coverage(from: now, to: .distantFuture)!
+      precondition(undated.dated == 0 && undated.rejected == 2)
+      precondition(damaged.summary(from: now, to: .distantFuture) == nil)
       model.scan = damaged
       precondition(model.health(at: now).hasPrefix("Partial"))
       precondition(model.health(at: now.addingTimeInterval(300)).hasPrefix("Stale"))

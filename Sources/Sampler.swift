@@ -261,7 +261,18 @@ final class Sampler {
   private var lastTime: Double = 0
   private var net = Counters(), ssd = Counters()
   private var processes = [Int32: Usage]()
-  private var processTime = 0.0, slowTime = 0.0
+  private var processTime: Double?
+  private var slowTime = 0.0
+  // Owned exclusively by the sampling queue. Never bridge a CPU delta over
+  // time spent outside the CPU and memory detail tabs.
+  var processSession: UUID? {
+    didSet {
+      guard oldValue != processSession else { return }
+      processes = [:]
+      processFields = [:]
+      processTime = nil
+    }
+  }
   private var processFields = Fields(), slow = Fields()
   private var clockFactor: Double = {
     var info = mach_timebase_info_data_t()
@@ -317,9 +328,20 @@ final class Sampler {
       row["uptime"] = Int(now) - Int(boot.tv_sec)
     }
     row["thermal"] = ProcessInfo.processInfo.thermalState.rawValue < 2
-    if now - processTime >= 5.5 || now < processTime {
-      let next = processList()
-      let seconds = now - processTime
+    row.merge(rankings(at: now)) { $1 }
+    row.merge(slow) { $1 }
+    return row
+  }
+
+  private func rankings(at now: Double, scan: () -> [Int32: Usage] = processList,
+                        name: (Int32) -> String = processName) -> Fields {
+    guard processSession != nil else { return [:] }
+    // Warm up the first CPU delta on the next live tick, then resume the
+    // previous six-second cadence while the user is inspecting processes.
+    let interval = processFields["top_cpu"] == nil ? 1.5 : 5.5
+    let seconds = processTime.map { now - $0 } ?? 0
+    if processTime == nil || seconds >= interval || seconds < 0 {
+      let next = scan()
       processFields = [:]
       if seconds > 0, seconds < 15 {
         var busy = [(Int32, Double)]()
@@ -330,19 +352,45 @@ final class Sampler {
           busy.append((pid, Double(item.ticks - old.ticks) * clockFactor / seconds * 100))
         }
         let top = busy.sorted { $0.1 > $1.1 }.prefix(3).map {
-          ["name": processName($0.0), "value": $0.1] as Fields
+          ["name": name($0.0), "value": $0.1] as Fields
         }
         processFields["top_cpu"] = top
       }
       let top = next.values.sorted { $0.rss > $1.rss }.prefix(3).map {
-        ["name": processName($0.pid), "value": Double($0.rss) / mib] as Fields
+        ["name": name($0.pid), "value": Double($0.rss) / mib] as Fields
       }
       processFields["top_ram"] = top
       processes = next
       processTime = now
     }
-    row.merge(processFields) { $1 }
-    row.merge(slow) { $1 }
-    return row
+    return processFields
   }
+
+  #if OPS_TEST
+    static func testProcessDemand() {
+      let sampler = Sampler()
+      var scans = 0
+      func sample(_ now: Double) -> Fields {
+        sampler.rankings(at: now, scan: {
+          scans += 1
+          return [7: Usage(pid: 7, start: 1, rss: 2_097_152, ticks: UInt64(scans) * 100)]
+        }, name: { _ in "Synthetic" })
+      }
+      for tick in 0..<1800 { precondition(sample(Double(tick * 2)).isEmpty) }
+      precondition(scans == 0)
+      sampler.processSession = UUID()
+      let first = sample(3600)
+      precondition(first["top_ram"] != nil && first["top_cpu"] == nil && scans == 1)
+      precondition((sample(3602)["top_cpu"] as? [Fields])?.count == 1 && scans == 2)
+      for t in [3604.0, 3606.0] { precondition(sample(t)["top_cpu"] != nil && scans == 2) }
+      precondition(sample(3608)["top_cpu"] != nil && scans == 3)
+      sampler.processSession = nil
+      precondition(sampler.processes.isEmpty && sampler.processFields.isEmpty)
+      precondition(sample(3609).isEmpty && scans == 3)
+      sampler.processSession = UUID()
+      precondition(sample(3610)["top_cpu"] == nil && scans == 4)
+      precondition(sample(3612)["top_cpu"] != nil && scans == 5)
+      print("Synthetic process scans: zero over 1,800 idle ticks, fresh baseline after reopening.")
+    }
+  #endif
 }

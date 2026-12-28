@@ -141,14 +141,23 @@ and result objects. The originating tools control source-file retention.
   paths, which can contain your username, and the device and inode of each
   selected repository root and its `.git` directory. Older path-only entries
   and changed directory identities require confirmation in **Git activity**
-  before Git can read commits there. Ops Local asks local Git for
-  commit timestamps and counts them in memory. No commit subjects, authors,
-  file diffs or repository credentials are stored. Opening Timeline, Git activity or Home with its Git
-  widget visible can read these folders. Reports only do so with Git totals enabled.
+  before Git can read commits there. Ops Local checks both directories
+  before running Git, keeps them open during the read and rechecks their
+  identities before accepting the results. **Refresh** retries a read with
+  the saved selection. Only **Choose again…** or a new selection authorizes
+  a replacement folder. Ops Local counts commit timestamps in memory. It
+  stores no commit subjects, authors, file diffs or repository credentials.
+  Opening Timeline, Git activity or Home with its Git widget visible can
+  read these folders. Reports only do so with Git totals enabled.
 - `reports.json` holds your choices, period boundaries, time zone, numeric
   hardware summaries and optional aggregate commit and repository counts.
   It excludes folder names and account identifiers. Reports are off by
   default, stay on your Mac and are never emailed. Previews are temporary.
+  Automatic saving skips periods with neither hardware samples nor confirmed
+  commits. The app remembers empty periods in memory to avoid repeated
+  reads. When a schedule reaches its storage limit, only a newer period
+  can replace a saved report. A clock or time zone change can pause saving
+  for that schedule without deleting existing snapshots.
   App time and workflow results in **Open in Timeline** come from the
   current sources and are excluded from the saved report. Hardware comparisons
   use adjacent saved snapshots. Unsaved previews read both periods from
@@ -264,8 +273,13 @@ To remove one named profile, disconnect any Claude Code status line pointing
 to it, quit that copy and remove only its folder under `Profiles/`. To remove
 all profiles, first disconnect the helper and turn off **Open at Login**.
 Quit every copy and remove `~/Library/Application Support/Ops Local/`.
-That folder includes the default profile and all named profiles. Remove the
-app bundle and revoke any Accessibility permission separately. Original
+That folder includes the default profile and all named profiles. Each named
+profile saves Quick Start completion in its own `onboarding.json`. The default
+profile saves this flag in macOS preferences (`setupGuideCompleted`), so it
+can survive folder removal. To reopen the guide, choose **Quick start** from
+the dashboard’s ellipsis menu.
+
+Remove the app bundle and revoke any Accessibility permission separately. Original
 transcripts, Git folders, workflow results, exported layouts, history files,
 exported reports, provider records, clipboard contents and backups are
 outside these controls.

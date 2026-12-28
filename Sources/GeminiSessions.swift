@@ -106,6 +106,8 @@ private struct GeminiIndex: Sendable {
   var files = 0
   var skipped = 0
   let checked: Date
+  var expires: Date { checked.addingTimeInterval(1020) }
+  func isCurrent(at now: Date) -> Bool { checked <= now && now < expires }
 
   func summary(from: Date, to: Date) -> String {
     var count = 0, incomplete = 0, total: Int64 = 0
@@ -432,7 +434,7 @@ private struct GeminiLocation: Codable, Sendable {
     guard let location else { return "Off" }
     guard location.enabled else { return "Paused" }
     guard let index else { return "Waiting for scan" }
-    guard (0...1020).contains(now.timeIntervalSince(index.checked)) else { return "Scan stale" }
+    guard index.isCurrent(at: now) else { return "Scan stale" }
     if index.skipped > 0 || index.events.contains(where: { $0.tokens == nil }) { return "Partial scan" }
     return index.events.isEmpty ? "No matching responses" : "Scan complete"
   }
@@ -469,6 +471,7 @@ private struct GeminiLocation: Codable, Sendable {
       let result = await work.result
       self?.finish(result, ticket: ticket)
     }
+    changed()
   }
 
   fileprivate func finish(_ result: Result<GeminiIndex, Error>, ticket: Int) {
@@ -495,8 +498,9 @@ private struct GeminiLocation: Codable, Sendable {
   func summary(from: Date, to: Date) -> String? {
     guard from < to, location?.enabled == true else { return nil }
     let prefix = "Gemini CLI · "
-    guard let index, index.files > 0 else { return prefix + (busy ? "Scanning" : "No readable sessions") }
-    guard (0...1020).contains(Date().timeIntervalSince(index.checked)) else { return prefix + "Scan stale" }
+    if busy { return prefix + "Scanning" }
+    guard let index, index.files > 0 else { return prefix + "No readable sessions" }
+    guard index.isCurrent(at: Date()) else { return prefix + "Scan stale" }
     return prefix + index.summary(from: from, to: to)
   }
 }
@@ -529,31 +533,42 @@ private struct GeminiSessionPanel: View {
       if !model.warning.isEmpty { Text(model.warning).foregroundStyle(.orange) }
       if model.retry { Button("Retry saving off") { _ = model.retryPendingOptOut() } }
       if let index = model.index {
-        let end = Date()
-        let start = end.addingTimeInterval(-Double(days * 86400))
-        let groups = Dictionary(grouping: index.events.filter { start <= $0.at && $0.at < end }) { $0.model ?? "Unknown model" }
-        Picker("Period", selection: $days) {
-          Text("24 hours").tag(1)
-          Text("7 days").tag(7)
-          Text("30 days").tag(30)
-        }.pickerStyle(.segmented)
-        Text(index.summary(from: start, to: end)).font(.headline)
-        Text("Read \(index.checked.formatted()) · \(index.files) files · \(index.skipped) skipped files or records")
-          .foregroundStyle(.secondary)
-        List(groups.keys.sorted(), id: \.self) { name in
-          let events = groups[name] ?? []
-          let tokens = events.compactMap(\.tokens)
-          HStack {
-            Text(verbatim: name).privacySensitive().lineLimit(1)
+        TimelineView(.explicit([Date.distantPast, index.checked, index.expires])) { tick in
+          let end = max(tick.date, Date())
+          if index.isCurrent(at: end) {
+            results(index, through: end)
+          } else {
+            Text("Scan stale. Read again to see current counts.").foregroundStyle(.orange)
             Spacer()
-            Text("\(events.count) responses")
-            Text(tokens.isEmpty ? "—" : "\(tokens.reduce(0,+).formatted()) tokens")
           }
         }
       } else { Spacer() }
       Text("Only the folder, its identity and collection choice are saved. Pausing clears in-memory counts. Totals require reported input, output and total tokens. Cached tokens are never added twice.")
         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }.padding(20)
+  }
+
+  @ViewBuilder private func results(_ index: GeminiIndex, through end: Date) -> some View {
+    let start = end.addingTimeInterval(-Double(days * 86400))
+    let groups = Dictionary(grouping: index.events.filter { start <= $0.at && $0.at < end }) { $0.model ?? "Unknown model" }
+    Picker("Period", selection: $days) {
+      Text("24 hours").tag(1)
+      Text("7 days").tag(7)
+      Text("30 days").tag(30)
+    }.pickerStyle(.segmented)
+    Text(index.summary(from: start, to: end)).font(.headline)
+    Text("Read \(index.checked.formatted()) · \(index.files) files · \(index.skipped) skipped files or records")
+      .foregroundStyle(.secondary)
+    List(groups.keys.sorted(), id: \.self) { name in
+      let events = groups[name] ?? []
+      let tokens = events.compactMap(\.tokens)
+      HStack {
+        Text(verbatim: name).privacySensitive().lineLimit(1)
+        Spacer()
+        Text("\(events.count) responses")
+        Text(tokens.isEmpty ? "—" : "\(tokens.reduce(0,+).formatted()) tokens")
+      }
+    }
   }
 }
 
@@ -691,7 +706,10 @@ private struct GeminiSessionPanel: View {
     precondition(healthSummary() == "Scanning")
     model.finish(.success(report), ticket: model.currentTicket)
     precondition(model.health(at: now) == "Scan complete")
-    precondition(model.health(at: now.addingTimeInterval(1021)) == "Scan stale")
+    precondition(!report.isCurrent(at: now.addingTimeInterval(-1)))
+    precondition(report.isCurrent(at: report.expires.addingTimeInterval(-1)))
+    precondition(!report.isCurrent(at: report.expires))
+    precondition(model.health(at: report.expires) == "Scan stale")
     model.refresh()
     let ticket = model.currentTicket
     let changedSignal = DispatchSemaphore(value: 0)

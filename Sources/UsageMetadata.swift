@@ -9,6 +9,7 @@ struct UsageMetadataSummary: Sendable {
   let provider: String
   var events = 0
   var sessions = 0
+  var unidentifiedEvents = 0
   var unknownModels = 0
   var unknownProjects = 0
   var tokens: Int64 = 0
@@ -102,17 +103,35 @@ private struct UsagePair: Equatable, Sendable {
   }
 }
 
+// Each transcript variant can supply just one counter. Keep both fields
+// independent until every overlapping value has been checked.
+private struct PlannerCounters: Equatable, Sendable {
+  let input, output: Int64?
+  var valid: Bool { [input, output].compactMap { $0 }.allSatisfy { (0...1_000_000_000).contains($0) } }
+  var pair: UsagePair? { UsagePair(input, output) }
+  func conflicts(with other: Self) -> Bool {
+    (input != nil && other.input != nil && input != other.input)
+      || (output != nil && other.output != nil && output != other.output)
+  }
+}
+
 private struct MetadataEvent: Equatable, Sendable {
   let at: Date
   let model, project: String?
   let session: MetadataID?
   let pair: UsagePair?
   var conflicted = false
-  var plannerStep = false
+  var planner: PlannerCounters?
 
   // A later duplicate must never revive an ambiguous count.
   func merging(_ other: Self) -> Self {
-    let incompatible = ((plannerStep || other.plannerStep) && at != other.at)
+    var combined = planner ?? other.planner
+    var inconsistent = false
+    if let planner, let extra = other.planner {
+      inconsistent = planner.conflicts(with: extra)
+      combined = PlannerCounters(input: planner.input ?? extra.input, output: planner.output ?? extra.output)
+    }
+    let incompatible = inconsistent || (combined != nil && at != other.at)
       || (pair != nil && other.pair != nil && pair != other.pair)
       || (model != nil && other.model != nil && model != other.model)
       || (session != nil && other.session != nil && session != other.session)
@@ -121,8 +140,8 @@ private struct MetadataEvent: Equatable, Sendable {
       return Self(at: min(at, other.at), model: nil, project: nil, session: nil, pair: nil, conflicted: true)
     }
     return Self(at: min(at, other.at), model: model ?? other.model, project: project ?? other.project,
-                session: session ?? other.session, pair: pair ?? other.pair,
-                plannerStep: plannerStep || other.plannerStep)
+                session: session ?? other.session, pair: combined?.pair ?? pair ?? other.pair,
+                planner: combined)
   }
 }
 
@@ -133,7 +152,7 @@ private struct PlannerStep: Decodable {
   // These are independent reported counters. Cache reads can exceed input,
   // and reasoning or total fields need not be subsets or sums of this pair.
   let input_tokens, output_tokens: Int64?
-  var pair: UsagePair? { UsagePair(input_tokens, output_tokens) }
+  var counters: PlannerCounters { PlannerCounters(input: input_tokens, output: output_tokens) }
 }
 
 // The decoder only requests fields explicitly declared here. In particular,
@@ -242,7 +261,8 @@ private struct TranscriptParser {
       guard let plannerSession, let index = step.step_index, index >= 0 else { broken(); return }
       session = plannerSession
       record(key: "\(plannerSession):\(index)", timestamp: step.created_at,
-             eventModel: label(step.model, model: true), project: nil, counts: step.pair)
+             eventModel: label(step.model, model: true), project: nil, counts: step.counters.pair,
+             conflict: !step.counters.valid, planner: step.counters)
       return
     }
     guard let line = try? decoder.decode(TranscriptLine.self, from: bytes) else { broken(); return }
@@ -311,7 +331,8 @@ private struct TranscriptParser {
   }
 
   private mutating func record(key: String, timestamp: String?, eventModel: String?, project: String?,
-                               counts: UsagePair?, checkpoint: Int64? = nil, conflict: Bool = false) {
+                               counts: UsagePair?, checkpoint: Int64? = nil, conflict: Bool = false,
+                               planner: PlannerCounters? = nil) {
     guard let raw = timestamp, (20...64).contains(raw.utf8.count),
           raw.hasSuffix("Z") || raw.suffix(6).first == "+" || raw.suffix(6).first == "-",
           let at = precise.date(from: raw) ?? simple.date(from: raw),
@@ -325,7 +346,7 @@ private struct TranscriptParser {
     let id = SHA256.hash(data: Data(key.utf8))
     let sid = session.map { SHA256.hash(data: Data($0.utf8)) }
     let event = MetadataEvent(at: at, model: eventModel, project: project, session: sid, pair: counts,
-                              conflicted: conflict, plannerStep: source == .antigravity)
+                              conflicted: conflict, planner: planner)
     if let old = file.events[id] {
       let merged = old.merging(event)
       if merged.conflicted && !old.conflicted { file.uncertain += 1 }
@@ -364,6 +385,13 @@ private struct MetadataResult: Sendable {
   var status: String?
   var incomplete = false
   var partial: Bool { incomplete || files == 0 || events.isEmpty || skipped > 0 || malformed > 0 || conflicts > 0 }
+
+  func scanStatus(at now: Date, minutes: Int, busy: Bool) -> String? {
+    if busy { return "Scanning" }
+    guard let updated else { return status ?? "Waiting for a scan" }
+    guard (0...Double(minutes * 60 + 120)).contains(now.timeIntervalSince(updated)) else { return "Scan stale" }
+    return status
+  }
 
   mutating func merge(_ file: FileUsage) {
     files += 1
@@ -579,7 +607,7 @@ private struct UsageAggregate: Identifiable {
 private struct SessionTotals {
   var all = UsageAggregate(id: "All")
   var sessions = Set<MetadataID>()
-  var unknownModels = 0, unknownProjects = 0
+  var unknownModels = 0, unknownProjects = 0, unidentifiedEvents = 0
   var byModel = [String:UsageAggregate]()
   var byProject = [String:UsageAggregate]()
   init(_ result: MetadataResult, rates: [String: ManualRate], hours: Int, now: Date = Date()) {
@@ -590,7 +618,7 @@ private struct SessionTotals {
        groupLabels: Bool = true) {
     for event in result.events.values where event.at >= start && event.at < end {
       all.add(event, rates: rates)
-      if let session = event.session { sessions.insert(session) }
+      if let session = event.session { sessions.insert(session) } else { unidentifiedEvents += 1 }
       if event.model == nil { unknownModels += 1 }
       if event.project == nil { unknownProjects += 1 }
       guard groupLabels else { continue }
@@ -754,12 +782,14 @@ private struct SessionTotals {
       task = nil
       tick()
     }
+    notifyOverview()
   }
 
   func summary(from: Date, to: Date) -> UsageMetadataSummary {
     var summary = UsageMetadataSummary(provider: tool.rawValue)
     let view = SessionTotals(result, rates: settings.rates, from: from, to: to, groupLabels: false)
     summary.sessions = view.sessions.count
+    summary.unidentifiedEvents = view.unidentifiedEvents
     summary.unknownModels = view.unknownModels
     summary.unknownProjects = view.unknownProjects
     let totals = view.all
@@ -768,11 +798,9 @@ private struct SessionTotals {
     summary.priced = totals.priced
     summary.estimate = totals.priced == 0 ? nil : totals.estimate
     summary.incomplete = totals.incomplete
-    let age = Date().timeIntervalSince(result.updated ?? .distantPast)
-    summary.partial = result.partial || !settings.enabled || busy || totals.incomplete > 0 ||
-      !(0...Double(settings.minutes * 60 + 120)).contains(age)
     summary.updated = result.updated
-    summary.status = busy ? "Scanning" : result.status
+    summary.status = result.scanStatus(at: Date(), minutes: settings.minutes, busy: busy)
+    summary.partial = result.partial || !settings.enabled || summary.status != nil || totals.incomplete > 0
     return summary
   }
 }
@@ -991,11 +1019,9 @@ enum UsageMetadata {
       if source.unsavedStop { return name + "Pause not saved" }
       if !source.warning.isEmpty { return name + "Check settings" }
       guard source.settings.enabled else { return name + "Off" }
-      if source.busy { return name + "Scanning" }
-      if let status = source.result.status { return name + status }
-      guard let updated = source.result.updated else { return name + "Waiting for scan" }
-      let age = Date().timeIntervalSince(updated)
-      guard (0...Double(source.settings.minutes * 60 + 120)).contains(age) else { return name + "Scan stale" }
+      if let status = source.result.scanStatus(at: Date(), minutes: source.settings.minutes, busy: source.busy) {
+        return name + status
+      }
       return name + (source.result.partial ? "Partial scan" : "Scan complete")
     }.joined(separator: " • ")
   }
@@ -1134,6 +1160,18 @@ enum UsageMetadata {
     let plannerRates = ["gemini-fixture": ManualRate(input: 1, output: 2)]
     let matched = SessionTotals(joined, rates: plannerRates, hours: 24).all
     precondition(!joined.partial && matched.priced == 1 && matched.input == 10 && matched.output == 5)
+    let onlyInput = step.replacingOccurrences(of: #""output_tokens":5,"#, with: "")
+    for n in [99, -1] {
+      let bad = onlyInput.replacingOccurrences(of: ":10,", with: ":\(n),")
+      try Data((bad + "\n").utf8).write(to: short)
+      let collision = await planner.scan(folder: dir, expected: identity)
+      precondition(collision.partial && collision.events.first?.value.pair == nil)
+    }
+    try Data((onlyInput + "\n").utf8).write(to: twin)
+    try Data((noCounts + "\n").utf8).write(to: short)
+    let stitched = await planner.scan(folder: dir, expected: identity)
+    precondition(!stitched.partial && stitched.events.first?.value.pair == UsagePair(10, 5))
+    try Data((noModel + "\n").utf8).write(to: twin)
     let earlier = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-60))
     try Data((noCounts.replacingOccurrences(of: at, with: earlier) + "\n").utf8).write(to: short)
     let differentTime = await planner.scan(folder: dir, expected: identity)
@@ -1182,6 +1220,10 @@ enum UsageMetadata {
     precondition(SessionTotals(result, rates: rates, from: now, to: now.addingTimeInterval(1)).all.events == 1)
     precondition(SessionTotals(result, rates: rates, from: now.addingTimeInterval(-1), to: now).all.events == 0)
     let brief = SessionTotals(result, rates: rates, from: now, to: now.addingTimeInterval(1), groupLabels: false)
+    precondition(brief.unidentifiedEvents == 1 && brief.sessions.isEmpty)
+    result.updated = now
+    precondition(result.scanStatus(at: now, minutes: 5, busy: true) == "Scanning")
+    precondition(result.scanStatus(at: now.addingTimeInterval(421), minutes: 5, busy: false) == "Scan stale")
     precondition(brief.all.input == counts.all.input && brief.all.output == counts.all.output)
     precondition(brief.byProject.isEmpty && brief.byModel.isEmpty && brief.all.estimate == counts.all.estimate)
     precondition(counts.byProject["alpha"]?.input == 12 && counts.byModel["claude-test"]?.output == 8)

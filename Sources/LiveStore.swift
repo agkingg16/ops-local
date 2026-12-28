@@ -48,6 +48,25 @@ final class LiveStore {
   private let source = Sampler()
   private var sensors = Fields(), history = LiveHistory()
   private var timer: DispatchSourceTimer?, sensorTimer: DispatchSourceTimer?
+  // Menu demand belongs to the main queue. Only the serial sampler queue
+  // touches Sampler, including its process baseline and cached display names.
+  private var requestedSession: UUID?
+  func setProcessDemand(_ enabled: Bool) {
+    dispatchPrecondition(condition: .onQueue(.main))
+    guard enabled != (requestedSession != nil) else { return }
+    let session = enabled ? UUID() : nil
+    requestedSession = session
+    queue.async { [weak self] in self?.source.processSession = session }
+  }
+
+  static func withoutRankings(_ row: Fields) -> Fields {
+    guard row["top_cpu"] != nil || row["top_ram"] != nil else { return row }
+    var filtered = row
+    filtered["top_cpu"] = nil
+    filtered["top_ram"] = nil
+    return filtered
+  }
+
   func start(receive: @escaping (Fields) -> Void) {
     let sensorTimer = DispatchSource.makeTimerSource(queue: sensorQueue)
     sensorTimer.schedule(deadline: .now(), repeating: 5, leeway: .seconds(1))
@@ -83,7 +102,12 @@ final class LiveStore {
         }
         data["recorded"] = History.shared.record(stored)
         let sample = data
-        DispatchQueue.main.async { receive(sample) }
+        let session = self.source.processSession
+        DispatchQueue.main.async { [weak self] in
+          // A close and reopen can race a sample already in flight.
+          let current = session != nil && session == self?.requestedSession
+          receive(current ? sample : LiveStore.withoutRankings(sample))
+        }
       }
     }
     self.timer = timer

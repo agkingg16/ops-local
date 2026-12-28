@@ -1,4 +1,4 @@
-# Connecting AI tools in the 0.10.0 local preview
+# Connecting AI tools in the 0.10.1 local preview
 
 Hardware monitoring, Home search and local session indexing require no AI
 sign-in. Choose the source that answers your question. Some of these controls

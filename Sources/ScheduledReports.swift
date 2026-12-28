@@ -179,22 +179,43 @@ private struct DigestStore: Codable {
   var items: [LocalDigest] = []
   static let maxBytes = 512 * 1024
 
+  // Preserve saved snapshots across clock rollbacks and time-zone changes.
+  // A full cycle can only evict a snapshot for a strictly newer period.
+  func accepts(_ period: ReportPeriod) -> Bool {
+    let saved = items.filter { $0.id.cycle == period.cycle }
+    guard !saved.contains(where: { $0.id == period }) else { return false }
+    return saved.count < period.cycle.limit || saved.allSatisfy { $0.id.end < period.end }
+  }
+
   func due(at date: Date, zone: TimeZone = .current) -> [ReportPeriod] {
     ReportCycle.allCases.compactMap { cycle in
       guard automatic.contains(cycle), let id = ReportPeriod.last(cycle, at: date, zone: zone),
-            !items.contains(where: { $0.id == id }) else { return nil }
+            accepts(id) else { return nil }
       return id
     }
   }
 
-  mutating func add(_ digest: LocalDigest) {
-    let cycle = digest.id.cycle
-    items.removeAll { $0.id == digest.id }
-    items.insert(digest, at: 0)
-    if items.lazy.filter({ $0.id.cycle == cycle }).count > cycle.limit,
-       let last = items.lastIndex(where: { $0.id.cycle == cycle }) {
-      items.remove(at: last)
+  func pausedCycles(at date: Date, zone: TimeZone = .current) -> [ReportCycle] {
+    ReportCycle.allCases.filter { cycle in
+      guard automatic.contains(cycle), let id = ReportPeriod.last(cycle, at: date, zone: zone),
+            !items.contains(where: { $0.id == id }) else { return false }
+      return !accepts(id)
     }
+  }
+
+  static func hasActivity(_ digest: LocalDigest) -> Bool {
+    digest.samples > 0 || (digest.git?.commits ?? 0) > 0
+  }
+
+  mutating func add(_ digest: LocalDigest) {
+    guard Self.hasActivity(digest), accepts(digest.id) else { return }
+    let cycle = digest.id.cycle
+    let saved = items.indices.filter { items[$0].id.cycle == cycle }
+    if saved.count == cycle.limit,
+       let oldest = saved.min(by: { items[$0].id.end < items[$1].id.end }) {
+      items.remove(at: oldest)
+    }
+    items.insert(digest, at: 0)
   }
 
   static func read(_ url: URL) throws -> Self {
@@ -221,6 +242,24 @@ private struct DigestStore: Codable {
   }
 }
 
+// Remember only confirmed empty periods, never failures. Hardware can be backfilled
+// by an import. Git may also gain older commits without a selection change.
+private struct EmptyPeriods {
+  private var entries: [ReportCycle: (period: ReportPeriod, retry: ContinuousClock.Instant?)] = [:]
+
+  mutating func record(_ digest: LocalDigest, now: ContinuousClock.Instant = .now) {
+    guard !DigestStore.hasActivity(digest), (digest.git?.unavailable ?? 0) == 0 else { return }
+    if let git = digest.git, git.selected > 0, git.commits == nil { return }
+    let retry = (digest.git?.selected ?? 0) > 0 ? now + .seconds(3600) : nil
+    entries[digest.id.cycle] = (digest.id, retry)
+  }
+
+  func shouldCheck(_ period: ReportPeriod, now: ContinuousClock.Instant = .now) -> Bool {
+    guard let entry = entries[period.cycle], entry.period == period else { return true }
+    return entry.retry.map { now >= $0 } ?? false
+  }
+}
+
 @MainActor
 private final class DigestModel: ObservableObject {
   private let file: URL
@@ -229,6 +268,9 @@ private final class DigestModel: ObservableObject {
   @Published private(set) var errorText = ""
   @Published private(set) var preview: LocalDigest?
   private var previewBaseline: LocalDigest?
+  private var previewPending = false
+  private var emptyPeriods = EmptyPeriods()
+  @Published private(set) var pausedCycles: [ReportCycle] = []
 
   func baseline(for report: LocalDigest) -> LocalDigest? {
     guard let prior = report.id.previous else { return nil }
@@ -302,6 +344,7 @@ private final class DigestModel: ObservableObject {
     do {
       try next.save(file)
       store = next
+      pausedCycles = next.pausedCycles(at: Date())
       blocked = false
       needsRetry = false
       errorText = ""
@@ -316,10 +359,18 @@ private final class DigestModel: ObservableObject {
     }
   }
 
+  func imported(_ source: History) {
+    guard source === history else { return }
+    invalidate()
+    check()
+  }
+
   func invalidate() {
+    emptyPeriods = EmptyPeriods()
     generation &+= 1
     worker?.cancel()
     worker = nil
+    previewPending = false
     busy = false
     preview = nil
     previewBaseline = nil
@@ -339,8 +390,14 @@ private final class DigestModel: ObservableObject {
   }
 
   func check(preview cycle: ReportCycle? = nil) {
-    guard !preparingQuit, !busy, !blocked else { return }
+    guard !ScheduledReports.clearing, !preparingQuit, !busy, !blocked else { return }
     let now = Date()
+    if let prior = preview, ReportPeriod.last(prior.id.cycle, at: now) != prior.id {
+      preview = nil
+      previewBaseline = nil
+    }
+    let paused = store.pausedCycles(at: now)
+    if paused != pausedCycles { pausedCycles = paused }
     let periods: [ReportPeriod]
     if let cycle {
       guard let last = ReportPeriod.last(cycle, at: now) else {
@@ -348,16 +405,20 @@ private final class DigestModel: ObservableObject {
         return
       }
       periods = [last]
-    } else { periods = store.due(at: now) }
+    } else {
+      periods = store.due(at: now).filter { emptyPeriods.shouldCheck($0) }
+    }
     guard !periods.isEmpty else { return }
     let token = generation
     let selection = store.includeGit ? GitReadGate.shared.permit() : nil
     guard selection?.active != false else { return }
     let history = self.history
     busy = true
+    previewPending = cycle != nil
+    if previewPending { preview = nil; previewBaseline = nil }
     worker = Task {
       defer {
-        if token == generation { busy = false; worker = nil }
+        if token == generation { busy = false; previewPending = false; worker = nil }
       }
       for period in periods {
         guard token == generation else { return }
@@ -382,6 +443,8 @@ private final class DigestModel: ObservableObject {
                                    commits: counts.complete && counts.repositories > 0 ? counts.total : nil)
           }
           guard token == generation else { return }
+          // The local calendar can change while history or Git is being read.
+          guard ReportPeriod.last(period.cycle, at: Date()) == period else { continue }
           guard try publish(report, previewOnly: cycle != nil, selection: selection, baseline: baseline) else { return }
         } catch {
           if token == generation { errorText = "Couldn’t build a report from local history. Automatic reports retry in five minutes." }
@@ -399,7 +462,14 @@ private final class DigestModel: ObservableObject {
     if report.git != nil {
       guard store.includeGit, selection?.active == true else { return false }
     }
-    if !previewOnly { return change { $0.add(report) } }
+    if !previewOnly {
+      guard DigestStore.hasActivity(report) else {
+        emptyPeriods.record(report)
+        return true
+      }
+      guard store.accepts(report.id) else { return true }
+      return change { $0.add(report) }
+    }
     previewBaseline = baseline
     preview = report
     selected = nil
@@ -408,6 +478,9 @@ private final class DigestModel: ObservableObject {
   }
 
   func open(_ period: ReportPeriod) {
+    // A pending preview must not take over this selection. Leave a
+    // background automatic save running when browsing saved reports.
+    if previewPending { invalidate() }
     preview = nil
     previewBaseline = nil
     selected = period
@@ -545,10 +618,15 @@ private struct DigestView: View {
                 set: { value in model.configure { $0.includeGit = value } }))
               .disabled(model.needsRetry && !model.store.includeGit)
           }
-          Text("While open, Ops Local saves the last completed day or Monday–Sunday week. Enabling a schedule or reopening catches up only the most recent period.")
+          Text("Ops Local saves the last completed day or Monday–Sunday week with hardware readings or Git commits. It checks only the most recent period while open.")
           Text("This profile keeps 30 daily and 12 weekly reports. Nothing is sent. Previews aren’t saved.")
         }.font(.callout).frame(maxWidth: .infinity, alignment: .leading).padding(5)
       }.disabled(model.blocked && !model.needsRetry)
+      if !model.pausedCycles.isEmpty {
+        let cycles = model.pausedCycles.map(\.rawValue).joined(separator: ", ")
+        Text("\(cycles) saving paused to preserve newer reports. Check the clock and time zone. Saving resumes for a newer period.")
+          .foregroundStyle(.orange).font(.callout).fixedSize(horizontal: false, vertical: true)
+      }
       if !model.errorText.isEmpty {
         HStack {
           Text(model.errorText).foregroundStyle(.orange).font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -591,9 +669,35 @@ enum ScheduledReports {
   private static var window: NSWindow?
   private static var timer: Timer?
   private static var selectionObserver: NSObjectProtocol?
+  private static var changeObservers: [NSObjectProtocol] = []
 
-  static func hardwareCleared() {
+  private static func observeChanges(_ state: DigestModel) -> [NSObjectProtocol] {
+    let imported = Notification.Name("opsLocalHardwareImported")
+    let names: [Notification.Name] = [imported, .NSSystemClockDidChange, .NSSystemTimeZoneDidChange, .NSCalendarDayChanged]
+    return names.map { name in
+      NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { note in
+        if name == imported {
+          guard let source = note.object as? History else { return }
+          MainActor.assumeIsolated { state.imported(source) }
+        } else {
+          MainActor.assumeIsolated {
+            state.invalidate()
+            state.check()
+          }
+        }
+      }
+    }
+  }
+
+  fileprivate static var clearing = false
+  static func beginClear() {
+    clearing = true
     model?.invalidate()
+  }
+
+  static func endClear() {
+    model?.invalidate()
+    clearing = false
   }
 
   private static func observeSelection(_ state: DigestModel) -> NSObjectProtocol {
@@ -613,6 +717,7 @@ enum ScheduledReports {
     let state = DigestModel(directory: liveState)
     model = state
     selectionObserver = observeSelection(state)
+    changeObservers = observeChanges(state)
     let poll = Timer(timeInterval: 300, repeats: true) { _ in
       Task { @MainActor in state.check() }
     }
@@ -695,6 +800,22 @@ enum ScheduledReports {
     var store = DigestStore()
     store.automatic = [.daily, .weekly]
     precondition(store.due(at: monday, zone: zone) == [day, week])
+    var cache = EmptyPeriods()
+    let instant = ContinuousClock.now
+    cache.record(empty, now: instant)
+    precondition(!cache.shouldCheck(day, now: instant + .seconds(7200)))
+    precondition(cache.shouldCheck(week) && cache.shouldCheck(priorDay))
+    var gitEmpty = empty
+    gitEmpty.git = ReportGit(selected: 1, unavailable: 0, commits: 0)
+    cache.record(gitEmpty, now: instant)
+    precondition(!cache.shouldCheck(day, now: instant + .seconds(3599)))
+    precondition(cache.shouldCheck(day, now: instant + .seconds(3600)))
+    cache = EmptyPeriods()
+    gitEmpty.git = ReportGit(selected: 1, unavailable: 1, commits: nil)
+    cache.record(gitEmpty, now: instant)
+    precondition(cache.shouldCheck(day, now: instant))
+    store.add(empty)
+    precondition(store.items.isEmpty && store.due(at: monday, zone: zone) == [day, week])
     store.add(digest)
     store.add(digest)
     precondition(store.items.count == 1 && store.due(at: monday, zone: zone) == [week])
@@ -702,10 +823,25 @@ enum ScheduledReports {
     for i in 1...96 {
       let instant = monday.addingTimeInterval(Double(i) * 86400)
       for period in store.due(at: instant, zone: zone) {
-        store.add(LocalDigest(id: period, samples: 0, metrics: empty.metrics))
+        store.add(LocalDigest(id: period, samples: digest.samples, metrics: digest.metrics))
       }
     }
     precondition(store.items.count == 42)
+    let retained = store.items.map(\.id)
+    precondition(store.due(at: monday, zone: zone).isEmpty)
+    precondition(store.pausedCycles(at: monday, zone: zone) == [.daily, .weekly])
+    precondition(store.pausedCycles(at: autumn, zone: zone).isEmpty)
+    store.add(digest)
+    store.add(LocalDigest(id: week, samples: digest.samples, metrics: digest.metrics))
+    for period in store.due(at: autumn, zone: zone) {
+      store.add(LocalDigest(id: period, samples: 0, metrics: empty.metrics))
+    }
+    precondition(store.items.map(\.id) == retained)
+    var gitOnly = empty
+    gitOnly.git = ReportGit(selected: 1, unavailable: 0, commits: 1)
+    var gitStore = DigestStore()
+    gitStore.add(gitOnly)
+    precondition(gitStore.items.count == 1)
     let path = directory.appendingPathComponent("reports.json")
     try store.save(path)
     let read = try DigestStore.read(path)
@@ -721,10 +857,12 @@ enum ScheduledReports {
     precondition(!String(decoding: bytes, as: UTF8.self).contains("secret-fixture"))
     let attributes = try fs.attributesOfItem(atPath: path.path)
     precondition((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+    // Use a separate, non-full set to exercise out-of-order adjacent reports.
+    try DigestStore(automatic: [.daily, .weekly]).save(path)
     let second = DigestModel(directory: directory)
     // Existing files retain their schema and settings. Do not bridge missing days.
     let adjacent = try LocalDigest.compute(priorDay, history: history)
-    let skipped = try LocalDigest.compute(priorDay.previous!, history: history)
+    let skipped = LocalDigest(id: priorDay.previous!, samples: digest.samples, metrics: digest.metrics)
     let otherZone = ReportPeriod.last(.daily, at: Date(timeIntervalSince1970: Double(day.start)),
                                       zone: TimeZone(identifier: "America/Toronto")!)!
     precondition(otherZone.start == priorDay.start && otherZone.end == day.start && otherZone != priorDay)
@@ -806,7 +944,49 @@ enum ScheduledReports {
       precondition(restored.automatic.isEmpty && !restored.includeGit && restored.items.count == (clearAll ? 0 : 1))
     }
 
-    let live = DigestModel(directory: directory, history: History(directory: directory))
+    // An empty scheduled period is not reread on every poll. New records
+    // in this profile invalidate both the negative result and a pending preview.
+    let missing = directory.appendingPathComponent("backfill")
+    try fs.createDirectory(at: missing, withIntermediateDirectories: false)
+    let backfill = History(directory: missing)
+    let reports = DigestModel(directory: missing, history: backfill)
+    let observers = observeChanges(reports)
+    defer { for observer in observers { NotificationCenter.default.removeObserver(observer) } }
+    let yesterday = ReportPeriod.last(.daily, at: Date())!
+    let blank = try LocalDigest.compute(yesterday, history: backfill)
+    precondition(reports.change { $0.automatic = [.daily] })
+    let skippedEmpty = try reports.publish(blank, previewOnly: false, selection: nil)
+    precondition(skippedEmpty)
+    reports.check()
+    precondition(!reports.busy && reports.store.items.isEmpty)
+    reports.check(preview: .daily)
+    precondition(reports.busy)
+    let imported = Notification.Name("opsLocalHardwareImported")
+    NotificationCenter.default.post(name: imported, object: history)
+    precondition(reports.busy)
+    precondition(backfill.record(["at": yesterday.start + 60, "cpu": 3]))
+    NotificationCenter.default.post(name: imported, object: backfill)
+    let deadline = Date().addingTimeInterval(10)
+    while reports.busy && Date() < deadline {
+      _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+    }
+    precondition(!reports.busy && reports.preview == nil && reports.store.items.first?.samples == 1)
+    let visible = try reports.publish(blank, previewOnly: true, selection: nil)
+    precondition(visible && reports.preview != nil)
+    NotificationCenter.default.post(name: imported, object: backfill)
+    precondition(reports.preview == nil && reports.store.items.count == 1)
+    let previous = try LocalDigest.compute(yesterday.previous!, history: backfill)
+    let obsolete = try reports.publish(previous, previewOnly: true, selection: nil)
+    precondition(obsolete)
+    reports.check()
+    precondition(reports.preview == nil && !reports.busy)
+
+    let recent = History(directory: directory)
+    for cycle in ReportCycle.allCases {
+      let period = ReportPeriod.last(cycle, at: Date())!
+      precondition(recent.record(["at": period.start + 60, "cpu": 5]))
+    }
+    let live = DigestModel(directory: directory, history: recent)
     func waitForCheck() {
       let deadline = Date().addingTimeInterval(10)
       while live.busy && Date() < deadline {
@@ -819,8 +999,14 @@ enum ScheduledReports {
     precondition(live.preview != nil && live.store.items.isEmpty)
     precondition(live.baseline(for: live.preview!)?.id == live.preview!.id.previous)
     live.configure { $0.automatic = [.daily, .weekly] }
+    precondition(live.busy)
     waitForCheck()
     precondition(live.store.items.count == 2)
+    let savedWeek = live.store.items.first { $0.id.cycle == .weekly }!.id
+    live.check(preview: .daily)
+    precondition(live.busy)
+    live.open(savedWeek)
+    precondition(!live.busy && live.preview == nil && live.shown?.id == savedWeek)
     live.check()
     precondition(!live.busy && live.store.items.count == 2)
     live.clear()
