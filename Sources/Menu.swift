@@ -277,6 +277,10 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
   }
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.accessory)
+    MainActor.assumeIsolated {
+      QuotaDashboard.start()
+      AppUpdates.shared.start()
+    }
     meters.didChange = { [weak self] in
       guard let self else { return }
       if self.popover.isShown { self.popover.close() }
@@ -368,7 +372,11 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
       RunLoop.main.add(timer, forMode: .common)
     }
     MainActor.assumeIsolated {
-      AIWindow.update(cpu: current ? number(row, "cpu") : nil, ram: current ? number(row, "ram") : nil)
+      Diagnostics.shared.update(row)
+      #if !OPS_TEST
+      HardwareAlerts.shared.update(row)
+      #endif
+      AIWindow.update(cpu: current ? number(row, "cpu") : nil, ram: current ? number(row, "ram") : nil, measuredAt: number(row, "at") ?? 0)
     }
     refreshItems()
     if popover.isShown { refreshPanel() }
@@ -428,6 +436,15 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let open = NSMenuItem(title: "Open dashboard", action: #selector(openStats), keyEquivalent: "")
     open.target = self
     menu.addItem(open)
+    for (name, action) in [("Customize dashboard…", #selector(customizeDashboard)),
+                           ("Diagnostics…", #selector(diagnosticsWindow)),
+                           ("Hardware alerts…", #selector(alertWindow)),
+                           ("AI usage…", #selector(quotaWindow)),
+                           (MainActor.assumeIsolated { AppUpdates.shared.menuTitle }, #selector(updateWindow))] {
+      let item = NSMenuItem(title: name, action: action, keyEquivalent: "")
+      item.target = self
+      menu.addItem(item)
+    }
     if profileName == nil {
       let login = NSMenuItem(
         title: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
@@ -443,6 +460,12 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
       positioning: nil,
       at: NSPoint(x: 0, y: sender.isFlipped ? sender.bounds.maxY : sender.bounds.minY), in: sender)
   }
+  @objc private func customizeDashboard() { MainActor.assumeIsolated { DashboardPreferences.shared.show() } }
+  @objc private func diagnosticsWindow() { MainActor.assumeIsolated { Diagnostics.shared.show() } }
+  @objc private func alertWindow() { MainActor.assumeIsolated { HardwareAlerts.shared.show() } }
+  @objc private func quotaWindow() { MainActor.assumeIsolated { QuotaDashboard.show() } }
+  @objc private func updateWindow() { MainActor.assumeIsolated { AppUpdates.shared.show() } }
+
   private func readingChoices() -> NSMenu {
     let menu = NSMenu()
     menu.autoenablesItems = false

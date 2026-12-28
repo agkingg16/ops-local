@@ -57,6 +57,7 @@ if arguments.contains("--claude-statusline") {
     #if OPS_TEST
       Capacity.check()
       HardwareReport.check()
+      HardwareAlerts.check()
     #endif
     for (flag, expected) in [(Int32(1), "Normal"), (2, "Warning"), (4, "Critical")] {
       let level = LivePressure(rawValue: flag)!
@@ -190,6 +191,12 @@ let appDelegate = LiveApp()
   if CommandLine.arguments.contains("--ui-test") {
     appDelegate.testLayout()
     Dashboard.testLayout()
+    MainActor.assumeIsolated {
+      try! DashboardPreferences.check()
+      Diagnostics.check()
+      QuotaDashboard.test()
+      AppUpdates.test()
+    }
     exit(0)
   }
 #endif

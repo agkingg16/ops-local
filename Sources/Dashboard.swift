@@ -7,10 +7,20 @@ enum Dashboard {
   @MainActor private static var window: NSWindow?
   @MainActor private static let model = DashboardModel()
 
+  @MainActor static func openConnections() {
+    if !DashboardPreferences.shared.layout.showAI {
+      DashboardPreferences.shared.change { $0.showAI = true }
+    }
+    show(metric: model.metric)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { model.showAIOptions() }
+  }
+
   static func show(metric: Widget) {
     let id = metric.rawValue
     DispatchQueue.main.async {
-      model.metric = Widget(rawValue: id) ?? .cpu
+      let tiles = DashboardPreferences.shared.layout.tiles
+      let requested = Widget(rawValue: id) ?? .cpu
+      model.metric = tiles.contains(requested) ? requested : (tiles.first ?? .cpu)
       model.goToLatest()
       if window == nil {
         let panel = NSWindow(
@@ -280,6 +290,8 @@ enum Dashboard {
       sample.chart.previous["cpu_temp_c"] = History.Baseline(mean: 70, count: 45)
       let ramDelta = TrendView(metric: .ram, chart: sample.chart)
       precondition(ramDelta.comparison.contains("down 2.5 GiB"))
+      let noUpload = TrendView(metric: .network, chart: sample.chart, sent: true)
+      precondition(noUpload.chartTitle == "Sent" && noUpload.selectedCount == 0 && noUpload.prior == nil)
       let receivedDelta = TrendView(metric: .network, chart: sample.chart)
       precondition(receivedDelta.comparison.contains("down 512.0 KiB/s"))
       let temperatureDelta = TrendView(metric: .temperature, chart: sample.chart)
@@ -435,7 +447,7 @@ private enum DashboardSection: Hashable {
         let keys = Widget.allCases.map { metric in
           metric == .ram ? "ram_adjusted" : metric == .ssd ? "disk_available" : metric.route
         }
-        var next = try history.chart(hours: range, keys: keys, through: through)
+        var next = try history.chart(hours: range, keys: keys + ["upload"], through: through)
         for (alias, key) in [("ram", "ram_adjusted"), ("free", "disk_available")] {
           let latest = next.latest?[key]
           next.latest?[alias] = latest
@@ -467,6 +479,7 @@ private enum DashboardSection: Hashable {
     gemini = nil
     guard let command = Connections.shared.executable(.agy) else {
       checkingGemini = false
+      QuotaDashboard.failed(.gemini)
       geminiError = "Antigravity is unavailable. Open Antigravity Setup or choose the agy executable."
       return
     }
@@ -476,8 +489,12 @@ private enum DashboardSection: Hashable {
       self?.checkingGemini = false
       guard selection == Connections.shared.selection(.agy) else { return }
       switch result {
-      case .success(let usage): self?.gemini = usage
-      case .failure(let error): self?.geminiError = error.localizedDescription
+      case .success(let usage):
+        self?.gemini = usage
+        QuotaDashboard.record(.gemini, usage)
+      case .failure(let error):
+        self?.geminiError = error.localizedDescription
+        QuotaDashboard.failed(.gemini)
       }
     }
   }
@@ -489,6 +506,7 @@ private enum DashboardSection: Hashable {
     usage = nil
     guard let command = Connections.shared.executable(.codex) else {
       checking = false
+      QuotaDashboard.failed(.codex)
       codexError = "Codex is unavailable. Open Codex Setup or choose its installation."
       return
     }
@@ -498,8 +516,12 @@ private enum DashboardSection: Hashable {
       self?.checking = false
       guard selection == Connections.shared.selection(.codex) else { return }
       switch result {
-      case .success(let usage): self?.usage = usage
-      case .failure(let error): self?.codexError = error.localizedDescription
+      case .success(let usage):
+        self?.usage = usage
+        QuotaDashboard.record(.codex, usage)
+      case .failure(let error):
+        self?.codexError = error.localizedDescription
+        QuotaDashboard.failed(.codex)
       }
     }
   }
@@ -554,12 +576,12 @@ private struct MeterPicker: View {
 private enum SampleState {
   case recent, delayed, unavailable, invalidClock
 
-  static func status(_ row: Fields, meter: Widget, now: Date) -> Self {
+  static func status(_ row: Fields, meter: Widget, now: Date, sent: Bool = false) -> Self {
     guard let stamp = number(row, "at"), stamp > 0 else { return .invalidClock }
     let age = now.timeIntervalSince1970 - stamp
     if age < -1 { return .invalidClock }
     if age >= 180 { return .delayed }
-    return number(row, meter.route) == nil ? .unavailable : .recent
+    return number(row, meter == .network && sent ? "upload" : meter.route) == nil ? .unavailable : .recent
   }
 }
 
@@ -567,6 +589,12 @@ private struct DashboardView: View {
   @ObservedObject var model: DashboardModel
   @ObservedObject private var connections = Connections.shared
   @State private var showingAISetup = false
+  @ObservedObject private var preferences = DashboardPreferences.shared
+  @ObservedObject private var diagnostics = Diagnostics.shared
+  private var layout: DashboardLayout { preferences.layout }
+  private func title(_ widget: Widget) -> String {
+    widget == .network && layout.sent ? "Sent" : widget.historyTitle
+  }
   @Environment(\.controlActiveState) private var activity
 
   var body: some View {
@@ -590,7 +618,10 @@ private struct DashboardView: View {
               Text("Click a meter to inspect it. Right-click to change your choices or quit Ops Local.")
                 .font(.callout).foregroundStyle(.secondary)
               HStack {
-                Button("Show AI options", action: model.showAIOptions)
+                Button("Show AI options") {
+                  if !layout.showAI { preferences.change { $0.showAI = true } }
+                  DispatchQueue.main.async { model.showAIOptions() }
+                }
                 Button("Read privacy guide") {
                   if let url = Bundle.main.url(forResource: "PRIVACY", withExtension: "md") {
                     NSWorkspace.shared.open(url)
@@ -598,6 +629,17 @@ private struct DashboardView: View {
                 }
               }
             }.panelStyle()
+          }
+          HStack(spacing: 12) {
+            Button { preferences.show() } label: { Label("Customize", systemImage: "slider.horizontal.3") }
+            Button { Diagnostics.shared.show() } label: { Label("Diagnostics", systemImage: "stethoscope") }
+            Button { HardwareAlerts.shared.show() } label: { Label("Alerts", systemImage: "bell") }
+            Spacer()
+            Button { QuotaDashboard.show() } label: { Label("AI usage", systemImage: "chart.bar") }
+          }.controlSize(.small)
+          if diagnostics.writeFailed {
+            Label("History isn’t saving. Live meters continue. Open Diagnostics for details.",
+              systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
           }
           pageControls
           HStack(spacing: 6) {
@@ -616,7 +658,7 @@ private struct DashboardView: View {
               }
             } else if let last = model.chart.latest, let ts = number(last, "at") {
               let date = Date(timeIntervalSince1970: ts)
-              switch SampleState.status(last, meter: model.metric, now: .now) {
+              switch SampleState.status(last, meter: model.metric, now: .now, sent: layout.sent) {
               case .recent:
                 Label("Last sample \(date.formatted(date: .abbreviated, time: .standard))",
                   systemImage: "checkmark.circle")
@@ -624,7 +666,7 @@ private struct DashboardView: View {
                 Label("Delayed · \(date.formatted(date: .abbreviated, time: .standard))",
                   systemImage: "clock").foregroundStyle(.orange)
               case .unavailable:
-                Label("\(model.metric.historyTitle) unavailable in the latest sample",
+                Label("\(title(model.metric)) unavailable in the latest sample",
                   systemImage: "minus.circle")
               case .invalidClock:
                 Label("Sample time unavailable", systemImage: "clock.badge.exclamationmark")
@@ -642,40 +684,42 @@ private struct DashboardView: View {
               .foregroundStyle(.orange).font(.callout)
           }
           LazyVGrid(
-            columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 10
+            columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: layout.columns), spacing: 10
           ) {
-            ForEach(Widget.allCases, id: \.rawValue) { item in metricButton(item) }
+            ForEach(layout.tiles, id: \.rawValue) { item in metricButton(item) }
           }
-          TrendView(metric: model.metric, chart: model.chart)
-            .id("\(model.chart.hours)-\(model.chart.through ?? 0)-\(model.metric.rawValue)")
-          VStack(alignment: .leading, spacing: 12) {
-            Text("Optional AI connections").font(.headline)
-            Text(
-              "Use your signed-in tools. A saved path applies to this Mac, including Ask AI for Codex and Claude Code. Checking usage never sends a question."
-            )
-            .font(.callout).foregroundStyle(.secondary)
-            ConnectionWarning()
-            provider(geminiMode: false)
-            Divider()
-            provider(geminiMode: true)
-            Divider()
-            HStack {
-              Label("Claude Code", systemImage: "text.bubble").fontWeight(.semibold)
-              Spacer()
-              ConnectionPicker(tool: .claude)
-              Button("Status line…") { AIWindow.showSetup() }
-            }
-            if let snapshot = model.claude {
-              windows(snapshot)
-            } else {
-              Text("No local usage snapshot. Connect your Claude Code status line.")
-                .font(.callout).foregroundStyle(.secondary)
-            }
-            Divider()
-            Label("Local model", systemImage: "desktopcomputer").fontWeight(.semibold)
-            Text("In Ask AI, choose Local model to connect to a chat server running on this Mac.")
+          TrendView(metric: model.metric, chart: model.chart, sent: layout.sent)
+            .id("\(model.chart.hours)-\(model.chart.through ?? 0)-\(model.metric.rawValue)-\(layout.sent)")
+          if layout.showAI {
+            VStack(alignment: .leading, spacing: 12) {
+              Text("Optional AI connections").font(.headline)
+              Text(
+                "Use your signed-in tools. A saved path applies to this Mac, including Ask AI for Codex and Claude Code. Checking usage never sends a question."
+              )
               .font(.callout).foregroundStyle(.secondary)
-          }.panelStyle().id(DashboardSection.connections)
+              ConnectionWarning()
+              provider(geminiMode: false)
+              Divider()
+              provider(geminiMode: true)
+              Divider()
+              HStack {
+                Label("Claude Code", systemImage: "text.bubble").fontWeight(.semibold)
+                Spacer()
+                ConnectionPicker(tool: .claude)
+                Button("Status line…") { AIWindow.showSetup() }
+              }
+              if let snapshot = model.claude {
+                windows(snapshot)
+              } else {
+                Text("No local usage snapshot. Connect your Claude Code status line.")
+                  .font(.callout).foregroundStyle(.secondary)
+              }
+              Divider()
+              Label("Local model", systemImage: "desktopcomputer").fontWeight(.semibold)
+              Text("In Ask AI, choose Local model to connect to a chat server running on this Mac.")
+                .font(.callout).foregroundStyle(.secondary)
+            }.panelStyle().id(DashboardSection.connections)
+          }
         }
         .padding(.horizontal, 22)
         .padding(.bottom, 22)
@@ -687,14 +731,19 @@ private struct DashboardView: View {
     .safeAreaInset(edge: .top, spacing: 0) {
       header.background(Color(nsColor: .windowBackgroundColor))
     }
+    .onChange(of: layout.tiles) { _, tiles in
+      if !tiles.contains(model.metric) { model.metric = tiles.first ?? .cpu }
+    }
     .onChange(of: connections.paths) { old, new in
       if old["codex"] != new["codex"] {
         model.usage = nil
         model.codexError = nil
+        QuotaDashboard.failed(.codex)
       }
       if old["agy"] != new["agy"] {
         model.gemini = nil
         model.geminiError = nil
+        QuotaDashboard.failed(.gemini)
       }
     }
     .background(Color(nsColor: .windowBackgroundColor))
@@ -776,6 +825,7 @@ private struct DashboardView: View {
           ReportWindow.show(model.chart, selection: model.meters.visible)
         }.disabled(model.pending || model.chart.sampleCount == 0 || model.failure != nil)
         Divider()
+        Button("Software updates…") { AppUpdates.shared.show() }
         Button("Quick start", action: model.reopenQuickStart)
         Button("Privacy guide") {
           if let url = Bundle.main.url(forResource: "PRIVACY", withExtension: "md") {
@@ -796,13 +846,13 @@ private struct DashboardView: View {
   private func metricButton(_ item: Widget) -> some View {
     let selected = item == model.metric
     let tint = Color(nsColor: item.color)
-    let value = item.display(model.chart.latest.flatMap { number($0, item.route) })
+    let value = item.display(model.chart.latest.flatMap { number($0, item == .network && layout.sent ? "upload" : item.route) })
     return Button {
       model.metric = item
     } label: {
       VStack(alignment: .leading, spacing: 7) {
         Label {
-          Text(item.historyTitle)
+          Text(title(item))
         } icon: {
           Image(systemName: item.symbol).foregroundStyle(tint)
         }.font(.callout.weight(.medium))
@@ -820,9 +870,9 @@ private struct DashboardView: View {
           .stroke(selected ? tint : Color.primary.opacity(0.08), lineWidth: selected ? 1.5 : 1))
     }
     .buttonStyle(.plain)
-    .accessibilityLabel(item.historyTitle + ", " + (value == "—" ? "Unavailable" : value))
+    .accessibilityLabel(title(item) + ", " + (value == "—" ? "Unavailable" : value))
     .accessibilityAddTraits(selected ? .isSelected : [])
-    .help("Chart " + item.historyTitle)
+    .help("Chart " + title(item))
   }
 
   @ViewBuilder private func provider(geminiMode: Bool) -> some View {
@@ -988,13 +1038,16 @@ private struct TrendView: View {
   let prior: History.Baseline?
   let previousEnd: Int?
 
-  init(metric: Widget, chart: History.Chart) {
+  let chartTitle: String
+  init(metric: Widget, chart: History.Chart, sent: Bool = false) {
+    let key = sent && metric == .network ? "upload" : metric.route
+    chartTitle = key == "upload" ? "Sent" : metric.historyTitle
     self.metric = metric
     hours = chart.hours
-    prior = chart.previous[metric.route]
+    prior = chart.previous[key]
     previousEnd = chart.previousEnd
     minutes = chart.minutes
-    let series = chart.series[metric.route] ?? History.Series()
+    let series = chart.series[key] ?? History.Series()
     data = series.points
     selectedCount = series.count
     minimum = series.minimum
@@ -1017,7 +1070,7 @@ private struct TrendView: View {
   }
 
   var comparison: String {
-    guard let prior else { return "No \(metric.historyTitle) readings in the \(periodName)." }
+    guard let prior else { return "No \(chartTitle) readings in the \(periodName)." }
     guard selectedCount >= 2 && prior.count >= 2 else {
       return "Mean comparison needs at least two readings in each period."
     }
@@ -1083,7 +1136,7 @@ private struct TrendView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
       HStack {
-        Text(metric.historyTitle).font(.headline)
+        Text(chartTitle).font(.headline)
         Spacer()
         if !data.isEmpty {
           Text(
@@ -1110,7 +1163,7 @@ private struct TrendView: View {
           .frame(maxWidth: .infinity, alignment: .leading)
           .fixedSize(horizontal: false, vertical: true)
           .accessibilityElement(children: .ignore)
-          .accessibilityLabel("\(metric.historyTitle) mean comparison")
+          .accessibilityLabel("\(chartTitle) mean comparison")
           .accessibilityValue(comparison + (comparisonDetail.isEmpty ? "" : ". " + comparisonDetail))
         }
       }
@@ -1185,7 +1238,7 @@ private struct TrendView: View {
           cursor.index = nil
           return .handled
         }
-        .accessibilityLabel("History of \(metric.historyTitle), \(readingCount).")
+        .accessibilityLabel("History of \(chartTitle), \(readingCount).")
         .accessibilityHint("Use the arrow keys to inspect readings. Escape clears the selection.")
         .accessibilityValue((selected ?? data.last).map(describe) ?? "No readings")
         VStack(alignment: .trailing) {

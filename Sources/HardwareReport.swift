@@ -6,25 +6,25 @@ import UniformTypeIdentifiers
 // process name, prompt, provider account or path in the output.
 struct HardwareReport {
   struct Row: Identifiable {
-    let id: Widget
+    let id: String
     let name: String
     let unit: String
     let count: Int
     let values: [String]
 
-    init(_ widget: Widget, chart: History.Chart) {
-      id = widget
+    init(_ widget: Widget, chart: History.Chart, sent: Bool = false) {
+      id = sent ? "upload" : widget.route
       switch widget {
       case .cpu: (name, unit) = ("CPU usage", "%")
       case .ram: (name, unit) = ("Memory in use", "GiB")
       case .ssd: (name, unit) = ("SSD available", "GiB")
       case .gpu: (name, unit) = ("GPU activity", "%")
-      case .network: (name, unit) = ("Network received", "MiB/s")
+      case .network: (name, unit) = (sent ? "Network sent" : "Network received", "MiB/s")
       case .battery: (name, unit) = ("Battery level", "%")
       case .temperature: (name, unit) = ("CPU temperature", "°C")
       case .fans: (name, unit) = ("Fan 1", "rpm")
       }
-      if let series = chart.series[widget.route], series.count > 0,
+      if let series = chart.series[id], series.count > 0,
          series.minimum.isFinite, series.mean.isFinite, series.maximum.isFinite {
         count = series.count
         values = [series.minimum, series.mean, series.maximum].map {
@@ -47,10 +47,10 @@ struct HardwareReport {
     first = Date(timeIntervalSince1970: Double(start))
     last = Date(timeIntervalSince1970: Double(end))
     samples = chart.sampleCount
-    rows = Widget.allCases.map { Row($0, chart: chart) }
+    rows = Widget.allCases.map { Row($0, chart: chart) } + [Row(.network, chart: chart, sent: true)]
   }
 
-  func csv(_ selected: Set<Widget>) -> String {
+  func csv(_ selected: Set<String>) -> String {
     let iso = ISO8601DateFormatter()
     let period = [iso.string(from: first), iso.string(from: last), String(samples)]
     var lines = ["period_start_utc,period_end_utc,saved_samples,metric,unit,readings,low,mean,peak"]
@@ -78,7 +78,9 @@ enum ReportWindow {
     panel.isReleasedWhenClosed = false
     panel.title = "Hardware report · Ops Local"
     panel.contentMinSize = NSSize(width: 690, height: 440)
-    let host = NSHostingView(rootView: HardwareReportView(report: report, selected: selection))
+    var keys = Set(selection.map(\.route))
+    if selection.contains(.network) { keys.insert("upload") }
+    let host = NSHostingView(rootView: HardwareReportView(report: report, selected: keys))
     // A scroll view has no useful intrinsic height for a resizable AppKit window.
     host.sizingOptions = []
     let size = panel.contentLayoutRect.size
@@ -92,7 +94,7 @@ enum ReportWindow {
 
 private struct HardwareReportView: View {
   let report: HardwareReport
-  @State var selected: Set<Widget>
+  @State var selected: Set<String>
   @State private var notice = ""
 
   private func save() {
@@ -145,7 +147,7 @@ private struct HardwareReportView: View {
       Text("Readings count measurements for each metric. A dash exports as a blank field. Dates are shown in local time and saved in UTC.")
         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       HStack {
-        Button("Select all") { selected = Set(Widget.allCases); notice = "" }
+        Button("Select all") { selected = Set(report.rows.map(\.id)); notice = "" }
         Button("Clear selection") { selected.removeAll(); notice = "" }
         Spacer()
         Text(notice).font(.callout)
@@ -162,11 +164,14 @@ extension HardwareReport {
     var chart = History.Chart(hours: 24)
     chart.windowEnd = 1_800_000_000
     precondition(HardwareReport(chart) == nil)
-    let row: Fields = ["cpu": 0, "private": "sensitive", "name": "private", "ram": 6, "fan1_rpm": 2200]
+    let row: Fields = ["cpu": 0, "upload": 1.25, "download": 0, "private": "sensitive", "name": "private", "ram": 6, "fan1_rpm": 2200]
     chart.append(row, at: 1_799_999_800)
     chart.append(["cpu": 10.5, "fan1_rpm": 1200, "unknown": 999], at: 1_799_999_900)
     let report = HardwareReport(chart)!
-    let csv = report.csv([.cpu, .gpu, .ram, .fans])
+    let outgoing = report.csv(["upload"])
+    precondition(outgoing.contains("Network sent,MiB/s,1,1.25,1.25,1.25"))
+    precondition(!outgoing.contains("Network received"))
+    let csv = report.csv(["cpu", "gpu", "ram", "fan1_rpm"])
     let rows = csv.components(separatedBy: "\r\n").filter { !$0.isEmpty }
     precondition(rows.count == 5 && rows.allSatisfy { $0.components(separatedBy: ",").count == 9 })
     precondition(rows[1].hasSuffix(",2,CPU usage,%,2,0,5.25,10.5"))

@@ -46,6 +46,12 @@ enum AskProvider: String, CaseIterable, Sendable {
   }
 }
 
+struct AskReading {
+  let at: Date
+  let text: String
+  func current(at now: Date) -> Bool { (0..<30).contains(now.timeIntervalSince(at)) }
+}
+
 enum AskRequest {
   static let maxBytes = 8192
 
@@ -122,13 +128,13 @@ enum AskRequest {
 @MainActor
 enum AIWindow {
   private static var window: NSWindow?
-  private static var sample: (at: Date, text: String)?
-  static func update(cpu: Double?, ram: Double?) {
-    sample = AskRequest.snapshot(cpu: cpu, ram: ram).map { (Date(), $0) }
+  private static var sample: AskReading?
+  static func update(cpu: Double?, ram: Double?, measuredAt: Double) {
+    sample = AskRequest.snapshot(cpu: cpu, ram: ram).map { AskReading(at: Date(timeIntervalSince1970: measuredAt), text: $0) }
   }
-  static var snapshot: String? {
-    guard let sample, Date().timeIntervalSince(sample.at) < 30 else { return nil }
-    return sample.text
+  static var snapshot: AskReading? {
+    guard let sample, sample.current(at: .now) else { return nil }
+    return sample
   }
 
   static func show() {
@@ -195,7 +201,7 @@ private struct AskView: View {
   @State private var provider: AskProvider = .codex
   @State private var question = ""
   @State private var shortcuts = false
-  @State private var snapshot: String?
+  @State private var snapshot: AskReading?
   @State private var answer = ""
   @State private var notice = ""
   @State private var request: Task<Void, Never>?
@@ -206,7 +212,7 @@ private struct AskView: View {
     guard let port = Int(localPort) else { return nil }
     return try? LocalChat(port: port, model: localModel)
   }
-  private var text: String { AskRequest.payload(question, snapshot: snapshot) }
+  private var text: String { AskRequest.payload(question, snapshot: snapshot?.text) }
 
   var body: some View {
     ZStack {
@@ -263,8 +269,9 @@ private struct AskView: View {
         .overlay(RoundedRectangle(cornerRadius: 7).stroke(.quaternary))
         .frame(minHeight: 68, idealHeight: 84, maxHeight: 125)
         .accessibilityLabel("Question").disabled(pending)
-      Toggle(
-        "Include current CPU and RAM usage",
+      HStack {
+        Toggle(
+        "Include CPU and RAM",
         isOn: Binding(
           get: { snapshot != nil },
           set: { include in
@@ -272,7 +279,24 @@ private struct AskView: View {
             notice = include && snapshot == nil ? "Waiting for a recent CPU and RAM sample." : ""
           }
         )
-      ).disabled(pending)
+        ).disabled(pending)
+        Spacer()
+        if let snapshot {
+          TimelineView(.periodic(from: .now, by: 1)) { _ in
+            if snapshot.current(at: .now) {
+              Text(snapshot.at, style: .time).font(.caption).foregroundStyle(.secondary)
+            } else {
+              Text("Reading expired").font(.caption).foregroundStyle(.orange)
+            }
+          }
+          Button("Refresh reading") {
+            if let next = AIWindow.snapshot {
+              self.snapshot = next
+              notice = ""
+            } else { notice = "Waiting for a recent CPU and RAM sample." }
+          }.disabled(pending)
+        }
+      }
       HStack {
         Text("Message preview").font(.headline)
         Spacer()
@@ -292,6 +316,7 @@ private struct AskView: View {
       .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       HStack {
         Button("Copy for another AI") {
+          guard validPreview() else { return }
           NSPasteboard.general.clearContents()
           notice =
             NSPasteboard.general.setString(text, forType: .string)
@@ -331,8 +356,16 @@ private struct AskView: View {
     localModel = ""
   }
 
+  private func validPreview() -> Bool {
+    if let snapshot, !snapshot.current(at: .now) {
+      notice = "Refresh or remove the expired reading, then review the preview."
+      return false
+    }
+    return true
+  }
+
   private func send() {
-    guard !pending else { return }
+    guard !pending, validPreview() else { return }
     let target = provider
     let payload = text
     let perform: @Sendable () async throws -> String

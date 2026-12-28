@@ -175,6 +175,10 @@ enum AskChecks {
     precondition(AskRequest.snapshot(cpu: 25, ram: .infinity) == nil)
     precondition(AskRequest.snapshot(cpu: 101, ram: 9) == nil)
     let sample = AskRequest.snapshot(cpu: 25.5, ram: 9.5)
+    let reading = AskReading(at: Date(timeIntervalSince1970: 100), text: sample!)
+    precondition(reading.current(at: Date(timeIntervalSince1970: 129)))
+    precondition(!reading.current(at: Date(timeIntervalSince1970: 130)))
+    precondition(!reading.current(at: Date(timeIntervalSince1970: 99)))
     precondition(sample == "CPU usage: 25.5%\nRAM in use: 9.50 GiB")
     precondition(AskRequest.payload("   ", snapshot: sample).isEmpty)
     let question = "Question: $HOME 'quotes' & permissions?\nעברית"

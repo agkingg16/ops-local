@@ -81,7 +81,7 @@ final class LiveStore {
         if let raw = number(stored, "free"), let disk = number(stored, "disk"), disk > 0 {
           stored["disk_used"] = 100 * (1 - raw / disk)
         }
-        History.shared.record(stored)
+        data["recorded"] = History.shared.record(stored)
         let sample = data
         DispatchQueue.main.async { receive(sample) }
       }

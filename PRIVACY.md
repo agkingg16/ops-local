@@ -36,6 +36,22 @@ These files use local user permissions without separate app-level encryption.
 System backups may retain copies. macOS also manages preferences such as
 window placement and the optional login item.
 
+## Optional settings and local alerts
+
+- `dashboard.json` stores the tile order, visibility, columns, network direction
+  and AI section preference. Diagnostics uses live availability and write status.
+- `alerts.json` stores enabled thresholds. Banners appear only while the app is
+  running. No alert history or system notification permission is required.
+- `quota-display.json` stores the pill, window and history settings. If enabled,
+  `quota-history.json` stores hourly peaks for up to 720 clock hours, including
+  the current hour. Records contain provider, limit duration, percentage and
+  timestamps. Account switches share the profile. Turn history off and confirm
+  to remove saved peaks. Clearing hardware history does not remove quota peaks.
+- `updates.json` stores update preferences and check timing. Manual or opt-in
+  daily checks contact GitHub for public release information. GitHub can see
+  the network request. No profile, prompts or readings are sent. Downloads
+  require your action in the browser. Installation is manual.
+
 ## Hardware reports
 
 The app only writes a CSV when you choose **Save CSV** and a destination.
@@ -49,7 +65,7 @@ in place. Battery time estimates and power source are live readings only.
 
 - **Check usage** starts the selected or detected Codex or Antigravity CLI.
   The CLI may contact OpenAI or Google using your existing sign-in. Ops Local
-  requests usage limits and keeps the result in memory. It does not send a
+  requests usage limits. Readings stay in memory unless you opt into quota history. It does not send a
   chat prompt or consume reset credits during this check.
 - **Claude Code status line** requires [manual setup](CLAUDE_CODE.md).
   Claude Code provides its status JSON on standard input. The helper saves

@@ -4,6 +4,8 @@ Watch CPU, memory, storage, graphics, network and battery from your Mac’s menu
 
 **[Download Ops Local for Mac](https://github.com/agkingg16/ops-local/releases/download/v0.7.0/Ops-Local-0.7.0-arm64.zip)** · Apple silicon · macOS 14 or newer · [MIT](LICENSE)
 
+**0.8.0 local preview** · The published download above is 0.7.0. Build this checkout for diagnostics, alerts, quota history and dashboard layouts.
+
 ## Install the Mac app
 
 1. Download **Ops-Local-0.7.0-arm64.zip** above, or find it in [Releases](https://github.com/agkingg16/ops-local/releases).
@@ -80,6 +82,44 @@ Use the arrows above the graph to visit earlier or later periods with saved
 readings. The dates stay fixed as new samples arrive. Choose **Back to now**
 to resume following the latest readings.
 
+### Set up your dashboard
+
+Open **Customize** to hide or reorder tiles, choose two to four columns,
+switch between sent and received traffic, or hide the AI connections.
+Dashboard choices are saved per profile and are independent of the menu bar.
+The CSV report lets you select sent and received rates separately.
+
+Open **Diagnostics** for current hardware availability, history write status
+and optional tool detection. A tool being installed does not prove sign-in.
+The dashboard also warns when history cannot be saved.
+
+**Alerts** lets you enable individual CPU, memory, disk, temperature and
+low-battery thresholds. All start off. After ten seconds of sustained
+readings, Ops Local shows a temporary banner on this Mac. The reading must
+recover by three percentage points or three degrees before another alert,
+with a five-minute minimum between notifications. Battery alerts only apply
+when discharging.
+
+### Track AI limits
+
+Open **AI usage**. Select the five-hour or weekly window. Use **Connections**
+to check Codex or Gemini manually. Claude Code can provide readings through
+the optional [status line](CLAUDE_CODE.md). The floating pill and quota history
+are separate opt-ins. The pill can be dragged and hidden.
+
+The history chart shows the highest observed percentage for each interval,
+including the current partial hour. Choose 24 hours, seven days or 30 days.
+Gaps mean there was no observation. These percentages cannot establish token
+counts or costs. Switching accounts in the same profile combines the readings.
+
+### Check for updates
+
+Choose **Software updates** in the right-click menu or dashboard options.
+Check manually or opt into daily checks while the app runs. Downloads open
+in the browser. For Developer ID builds, **Verify app** checks the extracted
+app against the expected version, signing team and notarization before manual
+replacement in Finder. Local ad hoc builds lack a publisher identity.
+
 ### Compare periods and save a report
 
 The chart compares the selected metric with the immediately preceding
@@ -109,6 +149,8 @@ profile. Pin up to four favorites to the top, or use the pencil to edit a
 name or question without changing your current draft. **Use** fills the
 editor. Review the preview before choosing Send.
 Saved questions exclude answers and attached CPU and RAM readings.
+A reading expires after 30 seconds. Refresh or remove it before sending
+or copying the preview.
 
 Hardware monitoring works without signing in. The first CPU reading needs
 two samples. A dash means no reading is available. For example, a desktop
@@ -179,7 +221,7 @@ without a Git checkout or a build. Obtain the verifier and the archive's
 SHA-256 sidecar through a trusted channel.
 
 ```sh
-python3 -B scripts/verify-preview.py Ops-Local-0.7.0-arm64-local.zip Ops-Local-0.7.0-arm64-local.zip.sha256
+python3 -B scripts/verify-preview.py Ops-Local-0.8.0-arm64-local.zip Ops-Local-0.8.0-arm64-local.zip.sha256
 ```
 
 It checks the archive entries and signatures before running the packaged
