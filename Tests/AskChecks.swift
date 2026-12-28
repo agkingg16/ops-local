@@ -186,6 +186,37 @@ enum AskChecks {
       "ops-ask-check-\(UUID().uuidString)")
     try files.createDirectory(at: folder, withIntermediateDirectories: false)
     defer { try? files.removeItem(at: folder) }
+    let oldMask = umask(0o077)
+    var library = try QuestionLibrary(profile: folder)
+    let entry = SavedQuestion(title: "Personal", question: question)
+    try library.add(entry)
+    let saved = folder.appendingPathComponent("questions.json")
+    let metadata = try files.attributesOfItem(atPath: saved.path)
+    precondition((metadata[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+    var restored = try QuestionLibrary(profile: folder)
+    precondition(restored.items == [entry])
+    let other = folder.appendingPathComponent("other")
+    try files.createDirectory(at: other, withIntermediateDirectories: false)
+    let separate = try QuestionLibrary(profile: other)
+    precondition(separate.items.isEmpty)
+    for bad in [SavedQuestion(title: "personal", question: "duplicate"),
+                SavedQuestion(title: "Long", question: String(repeating: "é", count: 4097)),
+                SavedQuestion(title: "", question: "test")] {
+      precondition((try? restored.add(bad)) == nil)
+    }
+    try restored.remove(entry)
+    precondition(restored.items.isEmpty)
+    precondition((try? library.add(SavedQuestion.examples[0])) == nil)
+    for n in 1...QuestionLibrary.limit {
+      try restored.add(SavedQuestion(title: "Test \(n)", question: "test"))
+    }
+    precondition((try? restored.add(entry)) == nil)
+    try Data("invalid".utf8).write(to: saved)
+    precondition((try? QuestionLibrary(profile: folder)) == nil)
+    try files.createSymbolicLink(at: other.appendingPathComponent("questions.json"), withDestinationURL: saved)
+    precondition((try? QuestionLibrary(profile: other)) == nil)
+    umask(oldMask)
+    print("Question shortcuts passed private permissions, round trip, duplicate, limit, stale write and profile checks.")
     try nodeChecks(folder)
     let fake = folder.appendingPathComponent("stub")
     func install(_ command: String) throws {

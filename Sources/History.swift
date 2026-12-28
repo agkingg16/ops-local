@@ -90,9 +90,93 @@ final class History: @unchecked Sendable {
     }
   }
 
+  // Store a view preference only. All samples retain their original timestamps.
+  static let chartHours = [1, 24, 168, 720]
+  private var rangeURL: URL { directory.appendingPathComponent("history-range.json") }
+
+  func preferredHours() -> Int {
+    guard let props = try? rangeURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+      props.isRegularFile == true, props.isSymbolicLink != true, (props.fileSize ?? 100) < 32,
+      let data = try? Data(contentsOf: rangeURL),
+      let hours = try? JSONDecoder().decode(Int.self, from: data), Self.chartHours.contains(hours)
+    else { return 1 }
+    return hours
+  }
+
+  func remember(hours: Int) throws {
+    guard Self.chartHours.contains(hours) else { throw Failure.invalidRange }
+    try JSONEncoder().encode(hours).write(to: rangeURL, options: .atomic)
+  }
+
+  struct Point {
+    let bucket: Int
+    var time: Double
+    var value: Double
+    var count: Int
+  }
+
+  struct Series {
+    var points: [Point] = []
+    var count = 0
+    var minimum = 0.0
+    var maximum = 0.0
+    var mean = 0.0
+
+    mutating func append(_ value: Double, at: Int, bucket: Int) {
+      minimum = count == 0 ? value : min(minimum, value)
+      maximum = count == 0 ? value : max(maximum, value)
+      count += 1
+      mean += (value - mean) / Double(count)
+      if var last = points.last, last.bucket == bucket {
+        last.count += 1
+        last.value += (value - last.value) / Double(last.count)
+        last.time += (Double(at) - last.time) / Double(last.count)
+        points[points.count - 1] = last
+      } else {
+        points.append(Point(bucket: bucket, time: Double(at), value: value, count: 1))
+      }
+    }
+  }
+
+  // Aggregate off the main thread. A thirty-day window has up to 43,201
+  // rows but only 1,441 plotted points per metric. The latest sample and
+  // summary statistics always come from individual observations.
+  struct Chart {
+    let hours: Int
+    var latest: Fields?
+    var sampleCount = 0
+    var series: [String: Series] = [:]
+    var minutes: Int { hours == 720 ? 30 : hours == 168 ? 10 : 1 }
+
+    mutating func append(_ row: Fields, at: Int) {
+      sampleCount += 1
+      latest = row
+      let bucket = at / (60 * minutes)
+      for (key, raw) in row where key != "at" {
+        guard let value = (raw as? NSNumber)?.doubleValue, value.isFinite else { continue }
+        series[key, default: Series()].append(value, at: at, bucket: bucket)
+      }
+    }
+  }
+
+  func chart(hours: Int, keys: [String]) throws -> Chart {
+    guard Self.chartHours.contains(hours) else { throw Failure.invalidRange }
+    var chart = Chart(hours: hours)
+    try eachRow(hours: hours, keys: keys) { row, at in
+      chart.append(row, at: at)
+    }
+    return chart
+  }
+
   /// Select only the keys the chart needs. Unknown keys are ignored, never
   /// interpolated into SQL. Each row has its original sample time in seconds.
   func rows(hours: Int, keys: [String]? = nil) throws -> [Fields] {
+    var rows = [Fields]()
+    try eachRow(hours: hours, keys: keys) { row, _ in rows.append(row) }
+    return rows
+  }
+
+  private func eachRow(hours: Int, keys: [String]?, visit: (Fields, Int) -> Void) throws {
     guard (1...720).contains(hours) else { throw Failure.invalidRange }
     let selected = Self.metrics.filter { keys?.contains($0) ?? true }
     let columns = (["at"] + selected).map(Self.quoted).joined(separator: ",")
@@ -109,19 +193,19 @@ final class History: @unchecked Sendable {
         sqlite3_bind_int64(stmt, 1, Int64(start / 60))
         sqlite3_bind_int64(stmt, 2, Int64(start))
         sqlite3_bind_int64(stmt, 3, Int64(now))
-        var rows = [Fields]()
         while true {
           switch sqlite3_step(stmt) {
           case SQLITE_ROW:
-            var row: Fields = ["at": Int(sqlite3_column_int64(stmt, 0))]
+            let at = Int(sqlite3_column_int64(stmt, 0))
+            var row: Fields = ["at": at]
             for (i, name) in selected.enumerated() {
               let index = Int32(i + 1)
               if sqlite3_column_type(stmt, index) != SQLITE_NULL {
                 row[name] = sqlite3_column_double(stmt, index)
               }
             }
-            rows.append(row)
-          case SQLITE_DONE: return rows
+            visit(row, at)
+          case SQLITE_DONE: return
           default: throw Failure.storage
           }
         }

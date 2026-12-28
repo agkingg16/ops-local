@@ -16,7 +16,7 @@ compile Sources/Codex.swift Sources/Storage.swift Sources/ClaudeStatus.swift Tes
 connectors=(Sources/Codex.swift Sources/GeminiStatus.swift Sources/Storage.swift Sources/Connections.swift)
 compile "${connectors[@]}" Tests/ConnectionChecks.swift
 compile Sources/LocalChat.swift Tests/LocalChatChecks.swift
-compile "${connectors[@]}" Sources/AIWindow.swift Sources/LocalChat.swift Tests/AskChecks.swift
+compile "${connectors[@]}" Sources/AIWindow.swift Sources/SavedQuestions.swift Sources/LocalChat.swift Tests/AskChecks.swift
 xcrun swiftc -module-cache-path "$PWD/.build/modules" -swift-version 5 -target arm64-apple-macos14.0 -D OPS_TEST Sources/*.swift -lsqlite3 -o .build/Integrated
 .build/Integrated --self-test
 .build/Integrated --ui-test

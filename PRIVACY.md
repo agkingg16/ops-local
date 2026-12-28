@@ -17,7 +17,13 @@ The app stores its files under `~/Library/Application Support/Ops Local/`.
 - `history.sqlite3` holds up to one numeric sample per minute. Starting in version
   0.2.0, readings remain until you explicitly clear history. Chart ranges
   limit what you see without deleting older samples.
-- `widgets.json` saves menu bar selections.
+- `widgets.json` saves menu bar selections. `menu-display.json` stores
+  icon mode, unit choices and the network direction.
+- `history-range.json` stores the last selected chart period.
+- `questions.json` contains the names and text of questions you explicitly
+  save under Ask AI → Shortcuts. It excludes answers and automatically
+  attached readings. Avoid saving secrets. Remove individual entries in
+  Shortcuts. Clearing hardware history leaves your saved questions intact.
 - `tools.json` contains absolute file paths for CLI tools you explicitly
   choose. This can include your Mac username. **Use automatic** removes
   the relevant selection. If settings are unreadable, **Reset CLI choices**

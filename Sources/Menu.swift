@@ -5,8 +5,8 @@ import ServiceManagement
 // Widget IDs are stable across app updates.
 // A malformed, empty, or future configuration must not hide the entire menu.
 func savedWidgets(_ file: URL) -> Set<Widget>? {
-  guard let meta = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-    meta.isRegularFile == true, let size = meta.fileSize, size > 0, size <= 1024,
+  guard let meta = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+    meta.isRegularFile == true, meta.isSymbolicLink != true, let size = meta.fileSize, size > 0, size <= 1024,
     let bytes = try? Data(contentsOf: file),
     let ids = try? JSONDecoder().decode([Int].self, from: bytes),
     !ids.isEmpty, ids.allSatisfy({ Widget(rawValue: $0) != nil })
@@ -20,13 +20,69 @@ final class MeterSelection: ObservableObject {
   static let defaults: Set<Widget> = [.cpu, .ram, .ssd]
   static let shared = MeterSelection(directory: liveState)
   @Published private(set) var visible: Set<Widget>
+  @Published private(set) var display: [String: Bool]
+  var iconOnly: Bool { display["iconOnly"] == true }
   @Published private(set) var saveFailed = false
   var didChange: (() -> Void)?
   private let config: URL
+  private let displayConfig: URL
 
   init(directory: URL) {
     config = directory.appendingPathComponent("widgets.json")
     visible = savedWidgets(config) ?? Self.defaults
+    // Keep the existing widget array readable by previous builds.
+    displayConfig = directory.appendingPathComponent("menu-display.json")
+    if let meta = try? displayConfig.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+       meta.isRegularFile == true, meta.isSymbolicLink != true, let size = meta.fileSize, size <= 1024,
+       let data = try? Data(contentsOf: displayConfig),
+       let settings = try? JSONDecoder().decode([String: Bool].self, from: data) {
+      display = settings
+    } else {
+      display = [:]
+    }
+  }
+
+  @discardableResult func setIconOnly(_ compact: Bool) -> Bool {
+    setDisplay("iconOnly", compact)
+  }
+
+  private func setDisplay(_ key: String, _ enabled: Bool) -> Bool {
+    var next = display
+    next[key] = enabled
+    do {
+      try savePrivate(next, to: displayConfig)
+    } catch {
+      saveFailed = true
+      return false
+    }
+    saveFailed = false
+    display = next
+    didChange?()
+    return true
+  }
+
+  @discardableResult func setAlternate(_ widget: Widget, _ alternate: Bool) -> Bool {
+    guard let option = widget.displayOption else { return false }
+    return setDisplay(option.key, alternate)
+  }
+
+  func alternate(_ widget: Widget) -> Bool {
+    guard let option = widget.displayOption else { return false }
+    return display[option.key] == true
+  }
+
+  func reading(_ widget: Widget, _ samples: Fields) -> MenuReading {
+    widget.menuReading(samples, alternate: alternate(widget))
+  }
+
+  func compactLabel(_ samples: Fields) -> String {
+    let readings = Widget.allCases.filter(visible.contains).map { reading($0, samples).spoken }
+    return (["Ops Local"] + readings).joined(separator: " · ")
+  }
+
+  func compactTarget(selected: Int) -> Widget {
+    if let selected = Widget(rawValue: selected), visible.contains(selected) { return selected }
+    return Widget.allCases.first(where: visible.contains) ?? .cpu
   }
 
   func enabled(_ widget: Widget) -> Bool {
@@ -68,6 +124,7 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
   private let tabs = NSSegmentedControl(
     labels: Widget.allCases.map { $0.label }, trackingMode: .selectOne, target: nil, action: nil)
   private var items = [Widget: NSStatusItem]()
+  private var compactItem: NSStatusItem?
   private let meters = MeterSelection.shared
   private var samples = Fields()
   private func buildPanel() {
@@ -219,6 +276,29 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     if Onboarding.needsQuickStart() { Dashboard.show(metric: .cpu) }
   }
   private func applyItems() {
+    if meters.iconOnly {
+      for item in items.values { NSStatusBar.system.removeStatusItem(item) }
+      items.removeAll()
+      if compactItem == nil {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        compactItem = item
+        if profileName == nil { item.autosaveName = "OpsLocal-Compact" }
+        if let button = item.button {
+          button.target = self
+          button.action = #selector(show(_:))
+          button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+          button.image = NSImage(systemSymbolName: "waveform.path.ecg", accessibilityDescription: nil)
+          button.imagePosition = .imageOnly
+          button.setAccessibilityHelp("Open resource details. Right-click for menu bar settings.")
+        }
+      }
+      refreshItems()
+      return
+    }
+    if let compactItem {
+      NSStatusBar.system.removeStatusItem(compactItem)
+      self.compactItem = nil
+    }
     for widget in Widget.allCases.reversed() {
       if !meters.visible.contains(widget) {
         if let item = items.removeValue(forKey: widget) {
@@ -240,11 +320,19 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     refreshItems()
   }
   private func refreshItems() {
+    if let button = compactItem?.button {
+      let label = meters.compactLabel(samples)
+      if button.toolTip != label {
+        button.toolTip = label
+        button.setAccessibilityLabel(label)
+      }
+      return
+    }
     for (widget, item) in items {
-      let value = widget.mini(samples)
-      let description = "Ops Local · " + widget.spoken(value)
+      let reading = meters.reading(widget, samples)
+      let description = "Ops Local · " + reading.spoken
       guard let button = item.button, button.toolTip != description else { continue }
-      button.image = miniImage(widget, value)
+      button.image = miniImage(widget, reading.value, label: reading.label)
       button.toolTip = description
       button.setAccessibilityLabel(description)
       button.setAccessibilityHelp("Open resource details. Right-click for menu bar settings.")
@@ -265,7 +353,11 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     showAge()
   }
   @objc private func show(_ button: NSStatusBarButton) {
-    if NSApp.currentEvent?.type == .rightMouseUp {
+    if button === compactItem?.button {
+      button.tag = meters.compactTarget(selected: tabs.selectedSegment).rawValue
+    }
+    if NSApp.currentEvent?.type == .rightMouseUp ||
+      NSApp.currentEvent?.modifierFlags.contains(.control) == true {
       popover.close()
       tabs.selectedSegment = button.tag
       settings(button)
@@ -285,7 +377,15 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
   @objc private func settings(_ sender: NSButton) {
     let menu = NSMenu()
     menu.autoenablesItems = false
-    menu.addItem(.sectionHeader(title: "Show in menu bar · choose at least one"))
+    let compact = NSMenuItem(title: "Icon only", action: #selector(toggleCompact), keyEquivalent: "")
+    compact.state = meters.iconOnly ? .on : .off
+    compact.target = self
+    menu.addItem(compact)
+    let formats = NSMenuItem(title: "Meter readings", action: nil, keyEquivalent: "")
+    formats.submenu = readingChoices()
+    menu.addItem(formats)
+    menu.addItem(.separator())
+    menu.addItem(.sectionHeader(title: meters.iconOnly ? "Show on hover · choose at least one" : "Show in menu bar · choose at least one"))
     for widget in Widget.allCases {
       let item = NSMenuItem(title: widget.title, action: #selector(toggle(_:)), keyEquivalent: "")
       item.image = NSImage(systemSymbolName: widget.symbol, accessibilityDescription: nil)
@@ -313,6 +413,32 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     menu.popUp(
       positioning: nil,
       at: NSPoint(x: 0, y: sender.isFlipped ? sender.bounds.maxY : sender.bounds.minY), in: sender)
+  }
+  private func readingChoices() -> NSMenu {
+    let menu = NSMenu()
+    menu.autoenablesItems = false
+    for widget in Widget.allCases {
+      guard let option = widget.displayOption else { continue }
+      menu.addItem(.sectionHeader(title: widget.title))
+      for (index, name) in [option.standard, option.alternate].enumerated() {
+        let item = NSMenuItem(title: name, action: #selector(chooseReading(_:)), keyEquivalent: "")
+        item.target = self
+        item.tag = widget.rawValue
+        item.representedObject = index == 1
+        item.state = meters.alternate(widget) == (index == 1) ? .on : .off
+        menu.addItem(item)
+      }
+    }
+    return menu
+  }
+
+  @objc private func chooseReading(_ sender: NSMenuItem) {
+    guard let widget = Widget(rawValue: sender.tag), let alternate = sender.representedObject as? Bool else { return }
+    if !meters.setAlternate(widget, alternate) { NSSound.beep() }
+  }
+
+  @objc private func toggleCompact() {
+    if !meters.setIconOnly(!meters.iconOnly) { NSSound.beep() }
   }
   @objc private func toggle(_ sender: NSMenuItem) {
     guard let widget = Widget(rawValue: sender.tag) else { return }
@@ -366,6 +492,8 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         "history": [[1, 34.2, 32, 512, 10, 50, 100, 61, 1240] as [Any]],
       ]
       update(test)
+      let choices = readingChoices()
+      precondition(choices.items.filter { $0.state == .on }.count == 3)
       for widget in Widget.allCases {
         tabs.selectedSegment = widget.rawValue
         refreshPanel()

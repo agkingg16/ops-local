@@ -194,6 +194,7 @@ private struct AskView: View {
   @ObservedObject private var connections = Connections.shared
   @State private var provider: AskProvider = .codex
   @State private var question = ""
+  @State private var shortcuts = false
   @State private var snapshot: String?
   @State private var answer = ""
   @State private var notice = ""
@@ -208,10 +209,31 @@ private struct AskView: View {
   private var text: String { AskRequest.payload(question, snapshot: snapshot) }
 
   var body: some View {
+    ZStack {
+      if shortcuts {
+        QuestionShortcuts(draft: AskRequest.payload(question, snapshot: nil), close: { shortcuts = false }) { selected in
+          question = selected
+          snapshot = nil
+          answer = ""
+          notice = ""
+          shortcuts = false
+        }
+      } else {
+        editor
+      }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { event in
+      if AIWindow.isAskWindow(event.object) { clear() }
+    }
+    .onDisappear { clear() }
+  }
+
+  private var editor: some View {
     VStack(alignment: .leading, spacing: 14) {
       HStack {
         Text("Ask AI").font(.largeTitle.bold())
         Spacer()
+        Button("Shortcuts…") { shortcuts = true }.disabled(pending)
         Button("Claude Code setup…") { AIWindow.showSetup() }
       }
       Picker("Send with", selection: $provider) {
@@ -295,13 +317,10 @@ private struct AskView: View {
       }.frame(maxWidth: .infinity, minHeight: 60, maxHeight: .infinity)
     }
     .padding(22)
-    .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { event in
-      if AIWindow.isAskWindow(event.object) { clear() }
-    }
-    .onDisappear { clear() }
   }
 
   private func clear() {
+    shortcuts = false
     request?.cancel()
     request = nil
     question = ""

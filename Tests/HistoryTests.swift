@@ -90,6 +90,62 @@ enum HistoryTests {
     let resumed = try history.rows(hours: 1)
     precondition(resumed.count == 1 && resumed[0]["cpu"] as? Double == 50)
 
+    // Use a separate profile. Empty minutes and null sensors never count as zero.
+    let folder = liveState.appendingPathComponent("monthly")
+    try fs.createDirectory(at: folder, withIntermediateDirectories: false)
+    let month = History(directory: folder, clock: { 1_800_005_400 })
+    try month.remember(hours: 720)
+    precondition(History(directory: folder).preferredHours() == 720)
+    precondition(history.preferredHours() == 1)
+    do {
+      try month.remember(hours: 100)
+      preconditionFailure("Unexpected range was persisted")
+    } catch History.Failure.invalidRange {}
+    precondition(month.preferredHours() == 720)
+    precondition(month.record(["at": 1_800_000_000, "cpu": 0]))
+    precondition(month.record(["at": 1_800_000_060, "cpu": 90]))
+    precondition(month.record(["at": 1_800_001_800, "ram": 8]))
+    precondition(month.record(["at": 1_800_003_600, "cpu": 30]))
+    precondition(month.record(["at": 1_800_003_660, "cpu": 100]))
+    precondition(month.record(["at": 1_800_003_720, "cpu": 80]))
+    let chart = try month.chart(hours: 720, keys: ["cpu", "ram", "unknown"])
+    let cpu = chart.series["cpu"]!
+    precondition(chart.sampleCount == 6 && chart.minutes == 30)
+    precondition(cpu.count == 5 && cpu.minimum == 0 && cpu.maximum == 100 && cpu.mean == 60)
+    precondition(cpu.points.count == 2 && cpu.points[0].value == 45)
+    precondition(cpu.points[1].count == 3 && cpu.points[1].bucket - cpu.points[0].bucket == 2)
+    precondition(chart.latest?["cpu"] as? Double == 80 && chart.latest?["ram"] == nil)
+    precondition(chart.series["ram"]?.count == 1 && chart.series["unknown"] == nil)
+    // Seed a full month directly. Measure a real chart read, excluding fixture setup.
+    let dbPath = folder.appendingPathComponent("history.sqlite3")
+    var seed: OpaquePointer?
+    precondition(sqlite3_open(dbPath.path, &seed) == SQLITE_OK)
+    let seedSQL = """
+      WITH RECURSIVE minutes(n) AS (
+        VALUES (0) UNION ALL SELECT n+1 FROM minutes WHERE n < 43200
+      )
+      INSERT OR REPLACE INTO samples
+        (minute, "at", cpu, ram_adjusted, disk_available, gpu, download, battery, cpu_temp_c, fan1_rpm)
+      SELECT 30000090-n, 1800005400-60*n, n%100, 12, 300, 10, 1, 70, 60, 2500 FROM minutes
+      """
+    precondition(sqlite3_exec(seed, seedSQL, nil, nil, nil) == SQLITE_OK)
+    sqlite3_close(seed)
+    let keys = ["cpu", "ram_adjusted", "disk_available", "gpu", "download", "battery", "cpu_temp_c", "fan1_rpm"]
+    let started = ContinuousClock.now
+    let full = try month.chart(hours: 720, keys: keys)
+    let elapsed = started.duration(to: .now)
+    precondition(full.sampleCount == 43_201 && full.series.count == 8)
+    precondition(full.series.values.allSatisfy { $0.points.count == 1_441 && $0.count == 43_201 })
+    precondition(full.latest?["at"] as? Int == 1_800_005_400)
+    let week = try month.chart(hours: 168, keys: ["cpu"])
+    precondition(week.minutes == 10 && week.sampleCount == 10_081 && week.series["cpu"]?.points.count == 1_009)
+    print("Synthetic 30-day SQLite read and aggregation for 43,201 samples × 8 metrics: \(elapsed)")
+    try month.wipe()
+    precondition(month.preferredHours() == 720)
+    let preferences = folder.appendingPathComponent("history-range.json")
+    try Data("888".utf8).write(to: preferences)
+    precondition(month.preferredHours() == 1)
+    print("Verified isolated 30-day range, gaps, weighted summaries and bounded chart points.")
     let bad = History(directory: settings, clock: { now })
     precondition(!bad.record(["at": now, "ram": 1]))
     let symlinkFolder = liveState.appendingPathComponent("symlink")

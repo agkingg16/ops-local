@@ -36,8 +36,39 @@ enum Widget: Int, CaseIterable {
     default: return route
     }
   }
-  func mini(_ data: Fields) -> String {
-    guard let value = number(data, key) else { return "—" }
+  var displayOption: (key: String, standard: String, alternate: String)? {
+    switch self {
+    case .ram: return ("ramCapacity", "Percent in use", "GiB in use")
+    case .ssd: return ("ssdCapacity", "Percent used", "Available space")
+    case .network: return ("sent", "Receive rate", "Send rate")
+    default: return nil
+    }
+  }
+
+  func menuReading(_ data: Fields, alternate: Bool) -> MenuReading {
+    if alternate && self == .network {
+      let value = mini(data, overrideKey: "upload")
+      return MenuReading(label: "↑ Net", value: value,
+        spoken: value == "—" ? "Network sent unavailable" : "Network sent " + value)
+    }
+    if alternate && (self == .ram || self == .ssd) {
+      let rawFree = self == .ssd && data["disk_reclaimable"] == nil
+      let label = self == .ram ? "RAM used" : rawFree ? "SSD free" : "SSD avail."
+      let title = self == .ram ? "Memory in use" : rawFree ? "SSD free space" : "SSD available"
+      guard let amount = number(data, route), amount >= 0 else {
+        return MenuReading(label: label, value: "—", spoken: title + " unavailable")
+      }
+      let value = self == .ssd && amount >= 1024
+        ? String(format: "%.1f TiB", amount / 1024)
+        : String(format: amount >= 100 ? "%.0f GiB" : "%.1f GiB", amount)
+      return MenuReading(label: label, value: value, spoken: title + " · " + value)
+    }
+    let value = mini(data)
+    return MenuReading(label: miniLabel, value: value, spoken: spoken(value))
+  }
+
+  func mini(_ data: Fields, overrideKey: String? = nil) -> String {
+    guard let value = number(data, overrideKey ?? key) else { return "—" }
     switch self {
     case .network:
       if value == 0 { return "0 B/s" }
@@ -180,11 +211,18 @@ private func drawText(
   (text as NSString).draw(
     in: rect, withAttributes: [.font: font, .foregroundColor: color, .paragraphStyle: paragraph])
 }
-func miniImage(_ widget: Widget, _ text: String) -> NSImage {
-  let width: CGFloat = widget == .network ? 72 : (widget == .temperature ? 39 : 37)
+struct MenuReading {
+  let label: String
+  let value: String
+  let spoken: String
+}
+
+func miniImage(_ widget: Widget, _ text: String, label: String? = nil) -> NSImage {
+  let capacity = (widget == .ram || widget == .ssd) && (label ?? widget.miniLabel) != widget.miniLabel
+  let width: CGFloat = widget == .network ? 72 : capacity ? 63 : (widget == .temperature ? 39 : 37)
   let image = NSImage(size: NSSize(width: width, height: 22), flipped: true) { rect in
     drawText(
-      widget.miniLabel, .systemFont(ofSize: 9, weight: .semibold), .black,
+      label ?? widget.miniLabel, .systemFont(ofSize: 9, weight: .semibold), .black,
       NSRect(x: 0, y: -0.5, width: rect.width, height: 11.5), .center)
     drawText(
       text, .monospacedDigitSystemFont(ofSize: 11, weight: .bold), .black,

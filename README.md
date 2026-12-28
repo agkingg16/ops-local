@@ -6,7 +6,7 @@ Watch CPU, memory, storage, graphics, network and battery from your Mac’s menu
 
 ## Install the Mac app
 
-1. In **Assets**, download **Ops-Local-0.5.1-arm64.zip**.
+1. In **Assets**, download the **arm64.zip** app for the latest release.
 2. Unzip it. Quit any earlier copy and move **Ops Local.app** into **Applications** before opening it. For a user-only installation, use `~/Applications`.
 3. Open the app and choose your meters in **Quick Start**. Click a meter in the menu bar to return to the dashboard. There is no permanent Dock icon.
 
@@ -59,6 +59,21 @@ menu. Click a meter to inspect it, then choose **Open dashboard** for history.
 Right-click a meter to adjust the menu bar, enable Open at Login in the
 default profile, or quit.
 
+For a quieter menu bar, choose **Icon only** in Quick Start or the meter’s
+right-click menu. Hover over the icon to read the selected meters. Under
+**Meter readings**, switch memory between percent and GiB, SSD between
+percent used and space available, and network between receive and send rates.
+
+The dashboard remembers the last history range for each profile. The 7-day
+and 30-day charts use 10-minute and 30-minute averages respectively. The
+summary uses individual readings, so a short peak can exceed the highest
+plotted average. Empty intervals indicate missing samples.
+
+In **Ask AI → Shortcuts**, try an example or write your own question in the
+editor and open Shortcuts to name and save it. You can keep 20 questions per
+profile. **Use** fills the editor. Review the preview before choosing Send.
+Saved questions exclude answers and attached CPU and RAM readings.
+
 Hardware monitoring works without signing in. The first CPU reading needs
 two samples. A dash means no reading is available. For example, a desktop
 Mac usually has no battery and some laptops have no fan. The dashboard
@@ -77,7 +92,7 @@ space. The history chart leaves missing adjusted readings blank.
 ## What you get
 
 - CPU, RAM, storage, GPU, network, battery, temperature and fan meters, with recent graphs. The menu sampler runs about every two seconds and checks sensors about every five seconds.
-- Local numeric history, one sample per minute while running. The dashboard has one-hour, one-day and one-week windows. Version 0.2.0 keeps saved samples until you explicitly clear them. Data already pruned by earlier versions cannot be recovered from the app. The dashboard menu includes Clear history.
+- Local numeric history, one sample per minute while running. The dashboard has one-hour, one-day, one-week and 30-day windows. Version 0.2.0 keeps saved samples until you explicitly clear them. Data already pruned by earlier versions cannot be recovered from the app. The dashboard menu includes Clear history.
 - Process names for the live top CPU and memory lists only. Network measurements use cumulative interface counters, never packet contents. Hardware support varies. CPU and GPU temperature keys are currently mapped for M5-family systems. Missing sensors appear as unavailable.
 - Optional AI usage. **Codex** and **Gemini via Google Antigravity** use the signed-in command-line tools on your Mac when you click Check usage. Choose a trusted installation if discovery fails. Saved paths persist across launches. Codex uses the same choice for quota and Ask AI. The Claude Code choice controls Ask AI, independently of the status-line snapshot. **Use automatic** forgets a choice. A missing saved tool fails closed. The five-hour timer comes from the reported reset deadline. A full rolling window is marked ready only while its reading is fresh. The Gemini web app has separate limits. [Claude Code setup](CLAUDE_CODE.md) uses an opt-in local status line.
 - **Ask AI** previews a request before sending it to Codex, Claude Code or a local model. A CPU and memory summary is optional. Use Copy for another AI to handle other services yourself. Check usage and Ask AI are separate. Only Ask AI submits a prompt, which can use allowance or incur charges. Some CLI versions and organization policies may block these features.
@@ -128,7 +143,7 @@ without a Git checkout or a build. Obtain the verifier and the archive's
 SHA-256 sidecar through a trusted channel.
 
 ```sh
-python3 -B scripts/verify-preview.py Ops-Local-0.5.1-arm64-local.zip Ops-Local-0.5.1-arm64-local.zip.sha256
+python3 -B scripts/verify-preview.py Ops-Local-0.6.0-arm64-local.zip Ops-Local-0.6.0-arm64-local.zip.sha256
 ```
 
 It checks the archive entries and signatures before running the packaged

@@ -30,7 +30,7 @@ enum Dashboard {
       // The first host CPU and network readings need two counter samples.
       // Re-read the initial row once instead of showing a blank chart for a minute.
       DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-        guard window?.isVisible == true, !model.confirmWipe, model.rows.count <= 1 else { return }
+        guard window?.isVisible == true, !model.confirmWipe, model.chart.sampleCount <= 1 else { return }
         model.load()
       }
     }
@@ -54,7 +54,18 @@ enum Dashboard {
       defer { try? files.removeItem(at: profile) }
       try Onboarding.set(true, for: Onboarding.completed, profile: profile)
       let meters = MeterSelection(directory: profile)
-      let model = DashboardModel(onboardingProfile: profile, meters: meters)
+      let history = History(directory: profile)
+      let model = DashboardModel(onboardingProfile: profile, meters: meters, history: history)
+      model.hours = 720
+      model.saveRange()
+      precondition(!model.rangeSaveFailed && history.preferredHours() == 720)
+      let restoredRange = DashboardModel(onboardingProfile: profile, meters: meters, history: history)
+      precondition(restoredRange.hours == 720)
+      let unavailable = History(directory: profile.appendingPathComponent("missing"))
+      let unsaved = DashboardModel(onboardingProfile: profile, meters: meters, history: unavailable)
+      unsaved.hours = 24
+      unsaved.saveRange()
+      precondition(unsaved.rangeSaveFailed && unsaved.hours == 24 && history.preferredHours() == 720)
       precondition(model.setupCompleted && meters.visible == MeterSelection.defaults)
       var changes = 0
       meters.didChange = { changes += 1 }
@@ -66,6 +77,41 @@ enum Dashboard {
       precondition(!other.select([.ram]) && other.saveFailed)
       precondition(other.visible == MeterSelection.defaults && meters.visible == [.network])
       precondition(meters.select(MeterSelection.defaults) && changes == 2)
+      precondition(!meters.iconOnly && meters.setIconOnly(true) && changes == 3)
+      let compact = MeterSelection(directory: profile)
+      precondition(compact.iconOnly && compact.visible == MeterSelection.defaults)
+      precondition(compact.compactTarget(selected: Widget.ram.rawValue) == .ram)
+      precondition(compact.compactTarget(selected: Widget.gpu.rawValue) == .cpu)
+      let label = compact.compactLabel(["cpu": 23, "disk_used": 47, "gpu": 5])
+      precondition(label.contains("CPU usage · 23%") && label.contains("Memory in use unavailable"))
+      precondition(label.contains("SSD used 47%") && !label.contains("GPU"))
+      for widget in [Widget.ram, .ssd, .network] {
+        precondition(meters.setAlternate(widget, true))
+      }
+      let alternate = MeterSelection(directory: profile)
+      precondition(alternate.iconOnly && !alternate.setAlternate(.cpu, true))
+      let readings: Fields = ["ram": 29.5, "free": 2048, "disk_reclaimable": 256,
+        "download": 0.0, "upload": 1.5]
+      let ram = alternate.reading(.ram, readings)
+      let disk = alternate.reading(.ssd, readings)
+      let net = alternate.reading(.network, readings)
+      precondition(ram.value == "29.5 GiB" && disk.value == "2.0 TiB")
+      precondition(alternate.reading(.ssd, ["free": 500]).label == "SSD free")
+      precondition(net.value == "1.5 MiB/s" && net.spoken == "Network sent 1.5 MiB/s")
+      precondition(alternate.reading(.network, ["download": 3.25]).value == "—")
+      precondition(alternate.compactLabel(readings).contains("SSD available · 2.0 TiB"))
+      precondition(!other.alternate(.ram) && !other.setAlternate(.ram, true))
+      precondition(!other.setIconOnly(true) && other.saveFailed && !other.iconOnly)
+      precondition(meters.select([.network]) && meters.iconOnly && changes == 7)
+      precondition(meters.compactTarget(selected: Widget.cpu.rawValue) == .network)
+      precondition(meters.setIconOnly(false) && changes == 8)
+      let restored = MeterSelection(directory: profile)
+      precondition(!restored.iconOnly && restored.visible == [.network] && restored.alternate(.network))
+      precondition(restored.setAlternate(.network, false))
+      precondition(restored.reading(.network, readings).value == "0 B/s")
+      try savePrivate(["iconOnly": "invalid"], to: profile.appendingPathComponent("menu-display.json"))
+      precondition(!MeterSelection(directory: profile).iconOnly)
+      precondition(meters.select(MeterSelection.defaults))
       let now = Date(timeIntervalSince1970: 500)
       let row: Fields = ["at": 500, "cpu": 0]
       precondition(SampleState.status(row, meter: .cpu, now: now) == .recent)
@@ -179,13 +225,23 @@ enum Dashboard {
 
     @MainActor private static func renderFixture() {
       let sample = DashboardModel()
-      sample.rows = (0..<45).map { i in
-        [
-          "at": Int(Date.now.timeIntervalSince1970) - i * 60,
+      sample.hours = 720
+      sample.chart = History.Chart(hours: sample.hours)
+      for i in (0..<45).reversed() {
+        let timestamp = Int(Date.now.timeIntervalSince1970) - i * 1800
+        sample.chart.append([
+          "at": timestamp,
           "cpu": 25 + i % 11, "ram": 12.5, "free": 400.0,
           "download": 1.4, "cpu_temp_c": 70, "battery": 86,
-        ]
-      }.reversed()
+        ], at: timestamp)
+      }
+      precondition(sample.chart.series["cpu"]?.points.count == 45)
+      let trend = TrendView(metric: .cpu, chart: sample.chart)
+      let point = Reading(bucket: 100, time: 180_060, value: 25, count: 3)
+      let label = trend.describe(point)
+      precondition(label.contains("30-min mean") && label.contains("3 readings") && label.contains("25.0%"))
+      let individual = TrendView(metric: .cpu, chart: History.Chart(hours: 1))
+      precondition(!individual.describe(point).contains("mean"))
       let view = NSHostingView(rootView: DashboardView(model: sample))
       for width: CGFloat in [680, 930] {
         view.frame = NSRect(x: 0, y: 0, width: width, height: 790)
@@ -222,19 +278,17 @@ extension Widget {
   }
 }
 
-private struct Reading {
-  let time: Double
-  let value: Double
-}
+private typealias Reading = History.Point
 
 private enum DashboardSection: Hashable {
   case quickStart, connections
 }
 
 @MainActor private final class DashboardModel: ObservableObject {
-  @Published var rows: [Fields] = []
+  @Published var chart: History.Chart
+  @Published var rangeSaveFailed = false
   @Published var metric = Widget.cpu
-  @Published var hours = 1
+  @Published var hours: Int
   @Published var pending = false
   @Published var confirmWipe = false
   @Published var claude: CodexUsage?
@@ -249,10 +303,15 @@ private enum DashboardSection: Hashable {
   let scrollRequests = PassthroughSubject<DashboardSection, Never>()
   private let dbQueue = DispatchQueue(label: "local.opslocal.history", qos: .userInitiated)
   private let onboardingProfile: URL?
+  private let history: History
   let meters: MeterSelection
 
   init(onboardingProfile: URL? = profileName == nil ? nil : liveState,
-       meters: MeterSelection = .shared) {
+       meters: MeterSelection = .shared, history: History = .shared) {
+    self.history = history
+    let initial = history.preferredHours()
+    hours = initial
+    chart = History.Chart(hours: initial)
     self.meters = meters
     self.onboardingProfile = onboardingProfile
     setupCompleted = Onboarding.value(Onboarding.completed, profile: onboardingProfile)
@@ -277,31 +336,40 @@ private enum DashboardSection: Hashable {
     }
   }
 
+  func saveRange() {
+    do {
+      try history.remember(hours: hours)
+      rangeSaveFailed = false
+    } catch { rangeSaveFailed = true }
+  }
+
   func load(clear: Bool = false) {
     guard !pending else { return }
     pending = true
     failure = nil
     let range = hours
-    dbQueue.async {
+    dbQueue.async { [history] in
       do {
-        if clear { try History.shared.wipe() }
-        let samples = try History.shared.rows(
-          hours: range, keys: Widget.allCases.map(\.route) + ["ram_adjusted", "disk_available"]
-        ).map { row in
-          var current = row
-          current["ram"] = row["ram_adjusted"]
-          current["free"] = row["disk_available"]
-          return current
+        if clear { try history.wipe() }
+        let keys = Widget.allCases.map { metric in
+          metric == .ram ? "ram_adjusted" : metric == .ssd ? "disk_available" : metric.route
         }
+        var next = try history.chart(hours: range, keys: keys)
+        for (alias, key) in [("ram", "ram_adjusted"), ("free", "disk_available")] {
+          let latest = next.latest?[key]
+          next.latest?[alias] = latest
+          next.series[alias] = next.series[key]
+        }
+        let samples = next
         let claude = ClaudeStatus.latest()
         DispatchQueue.main.async {
           self.claude = claude
-          self.rows = samples
+          self.chart = samples
           self.pending = false
         }
       } catch {
         DispatchQueue.main.async {
-          self.rows = []
+          self.chart = History.Chart(hours: range)
           self.failure =
             clear ? "Couldn’t clear the local history." : "Couldn’t read the local history."
           self.pending = false
@@ -383,11 +451,18 @@ private struct MeterPicker: View {
             .disabled(!meters.enabled(meter))
         }
       }
+      Toggle("Icon only", isOn: Binding(
+        get: { meters.iconOnly },
+        set: { meters.setIconOnly($0) }))
+        .toggleStyle(.checkbox)
+        .help("Replace separate menu bar readings with one icon. Hover over it to see the selected readings.")
       if meters.saveFailed {
         Label("Couldn’t save these meters. Your previous selection is still active.",
           systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
       } else {
-        Text("Keep at least one meter. Changes apply immediately. A dash means no reading is available.")
+        Text(meters.iconOnly
+          ? "Hover over the icon to see the selected readings. Click it for details."
+          : "Keep at least one meter. Right-click a meter for units and network direction.")
           .font(.callout).foregroundStyle(.secondary)
       }
     }
@@ -448,7 +523,7 @@ private struct DashboardView: View {
             } else if model.pending {
               ProgressView().controlSize(.small)
               Text("Reading local samples…")
-            } else if let last = model.rows.last, let ts = number(last, "at") {
+            } else if let last = model.chart.latest, let ts = number(last, "at") {
               let date = Date(timeIntervalSince1970: ts)
               switch SampleState.status(last, meter: model.metric, now: .now) {
               case .recent:
@@ -471,13 +546,17 @@ private struct DashboardView: View {
             Label("Local history · No automatic expiry", systemImage: "internaldrive")
           }
           .font(.callout).foregroundStyle(.secondary)
+          if model.rangeSaveFailed {
+            Label("Couldn’t save the history range for next launch.", systemImage: "exclamationmark.triangle")
+              .foregroundStyle(.orange).font(.callout)
+          }
           LazyVGrid(
             columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 10
           ) {
             ForEach(Widget.allCases, id: \.rawValue) { item in metricButton(item) }
           }
-          TrendView(metric: model.metric, hours: model.hours, rows: model.rows)
-            .id("\(model.hours)-\(model.metric.rawValue)")
+          TrendView(metric: model.metric, chart: model.chart)
+            .id("\(model.chart.hours)-\(model.metric.rawValue)")
           VStack(alignment: .leading, spacing: 12) {
             Text("Optional AI connections").font(.headline)
             Text(
@@ -551,9 +630,13 @@ private struct DashboardView: View {
         Text("1 hour").tag(1)
         Text("24 hours").tag(24)
         Text("7 days").tag(168)
+        Text("30 days").tag(720)
       }
-      .labelsHidden().pickerStyle(.segmented).frame(width: 236)
-      .onChange(of: model.hours) { _, _ in model.load() }
+      .labelsHidden().pickerStyle(.segmented).frame(width: 292)
+      .onChange(of: model.hours) { _, _ in
+        model.saveRange()
+        model.load()
+      }
       .disabled(model.pending)
       Button {
         AIWindow.show()
@@ -587,7 +670,7 @@ private struct DashboardView: View {
   private func metricButton(_ item: Widget) -> some View {
     let selected = item == model.metric
     let tint = Color(nsColor: item.color)
-    let value = item.display(model.rows.last.flatMap { number($0, item.route) })
+    let value = item.display(model.chart.latest.flatMap { number($0, item.route) })
     return Button {
       model.metric = item
     } label: {
@@ -771,21 +854,33 @@ private struct TrendView: View {
   let end: Double
   @StateObject private var cursor = Cursor()
   private var tint: Color { Color(nsColor: metric.color) }
-  private var readingCount: String { data.count == 1 ? "1 reading" : "\(data.count) readings" }
+  let readingCount: String
+  let minutes: Int
 
-  // A full week can hold 10,080 samples. Build the series only when the
-  // window receives new data or the selected metric changes.
-  init(metric: Widget, hours: Int, rows: [Fields]) {
+  init(metric: Widget, chart: History.Chart) {
     self.metric = metric
-    self.hours = hours
-    data = rows.compactMap { row in
-      guard let ts = number(row, "at"), let value = number(row, metric.route) else { return nil }
-      return Reading(time: ts, value: value)
-    }
-    minimum = data.lazy.map(\.value).min() ?? 0
-    maximum = data.lazy.map(\.value).max() ?? 0
-    mean = data.lazy.map(\.value).reduce(0, +) / Double(max(1, data.count))
+    hours = chart.hours
+    minutes = chart.minutes
+    let series = chart.series[metric.route] ?? History.Series()
+    data = series.points
+    minimum = series.minimum
+    maximum = series.maximum
+    mean = series.mean
+    readingCount = series.count == 1 ? "1 reading" : "\(series.count.formatted()) readings"
     end = max(Date.now.timeIntervalSince1970, data.last?.time ?? 0)
+  }
+
+  // Use one description for hover, keyboard inspection and VoiceOver.
+  // A grouped point is an interval mean, never a reading at the midpoint.
+  func describe(_ point: Reading) -> String {
+    let value = metric.display(point.value)
+    if minutes == 1 {
+      let at = Date(timeIntervalSince1970: point.time)
+      return "\(at.formatted(date: .abbreviated, time: .shortened)) · \(value)"
+    }
+    let start = Date(timeIntervalSince1970: Double(point.bucket * minutes * 60))
+    let count = point.count == 1 ? "1 reading" : "\(point.count) readings"
+    return "\(start.formatted(date: .abbreviated, time: .shortened)) · \(minutes)-min mean \(value) · \(count)"
   }
 
   private func nearest(_ time: Double) -> Int {
@@ -845,12 +940,12 @@ private struct TrendView: View {
               style: StrokeStyle(lineWidth: 1, dash: [3, 4]))
           }
           var line = Path()
-          var previous: Double?
+          var previous: Int?
           for p in data {
             let x = (p.time - start) / (end - start) * size.width
             let y = (1 - (p.value - low) / (high - low)) * size.height
             let pt = CGPoint(x: x, y: y)
-            if let last = previous, p.time - last < 100 {
+            if let last = previous, p.bucket == last + 1 {
               line.addLine(to: pt)
             } else {
               line.move(to: pt)
@@ -858,7 +953,7 @@ private struct TrendView: View {
                 Path(ellipseIn: CGRect(x: x - 2, y: y - 2, width: 4, height: 4)), with: .color(tint)
               )
             }
-            previous = p.time
+            previous = p.bucket
           }
           context.stroke(
             line, with: .color(tint), style: StrokeStyle(lineWidth: 1.7, lineJoin: .round))
@@ -896,8 +991,7 @@ private struct TrendView: View {
           return .handled
         }
         .accessibilityLabel("History of \(metric.historyTitle), \(readingCount).")
-        .accessibilityValue(
-          selected.map { metric.display($0.value) } ?? metric.display(data.last?.value))
+        .accessibilityValue((selected ?? data.last).map(describe) ?? "No readings")
         VStack(alignment: .trailing) {
           Text(metric.display(high))
           Spacer()
@@ -910,12 +1004,11 @@ private struct TrendView: View {
             date: hours >= 24 ? .abbreviated : .omitted, time: .shortened))
         Spacer()
         if let p = selected {
-          Text(
-            "\(Date(timeIntervalSince1970:p.time).formatted(date:.abbreviated,time:.shortened)) · \(metric.display(p.value))"
-          )
+          Text(describe(p))
           .fontWeight(.semibold).foregroundStyle(tint)
         } else {
-          Text("\(readingCount) · Gaps indicate missing samples")
+          Text(minutes == 1 ? "\(readingCount) · Gaps indicate missing samples"
+            : "\(readingCount) · \(minutes)-min averages · Gaps are empty intervals")
         }
         Spacer()
         Text("Now")
