@@ -279,6 +279,10 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     NSApp.setActivationPolicy(.accessory)
     MainActor.assumeIsolated {
       QuotaDashboard.start()
+      BackgroundCollection.shared.start()
+      UsageMetadata.start()
+      AppActivity.start()
+      WorkflowResults.start()
       ScheduledReports.start()
       NotificationCenter.default.addObserver(self, selector: #selector(gitSelectionChanged(_:)),
         name: Notification.Name("opsLocalGitSelectionChanged"), object: nil)
@@ -292,7 +296,7 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     buildPanel()
     applyItems()
     store.start { [weak self] row in self?.update(row) }
-    if Onboarding.needsQuickStart() { Dashboard.show(metric: .cpu) }
+    if Onboarding.needsQuickStart() || ProcessInfo.processInfo.environment["OPS_LOCAL_OPEN_HOME"] == "1" { Dashboard.show(metric: .cpu, home: true) }
   }
   private func applyItems() {
     if meters.iconOnly {
@@ -439,13 +443,20 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let open = NSMenuItem(title: "Open dashboard", action: #selector(openStats), keyEquivalent: "")
     open.target = self
     menu.addItem(open)
-    for (name, action) in [("Timeline…", #selector(timelineWindow)),
+    for (name, action) in [("Profiles…", #selector(profileWindow)),
+                           ("Timeline…", #selector(timelineWindow)),
                            ("Git activity…", #selector(gitWindow)),
                            ("Reports…", #selector(reportsWindow)),
                            ("Customize dashboard…", #selector(customizeDashboard)),
                            ("Diagnostics…", #selector(diagnosticsWindow)),
                            ("Hardware alerts…", #selector(alertWindow)),
                            ("AI usage…", #selector(quotaWindow)),
+                           ("Pill settings…", #selector(pillWindow)),
+                           ("Automatic checks…", #selector(collectionWindow)),
+                           ("Session activity…", #selector(sessionWindow)),
+                           ("Conversation archive…", #selector(archiveWindow)),
+                           ("App activity…", #selector(appWindow)),
+                           ("Workflow results…", #selector(resultsWindow)),
                            (MainActor.assumeIsolated { AppUpdates.shared.menuTitle }, #selector(updateWindow))] {
       let item = NSMenuItem(title: name, action: action, keyEquivalent: "")
       item.target = self
@@ -475,6 +486,13 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
   @objc private func customizeDashboard() { MainActor.assumeIsolated { DashboardPreferences.shared.show() } }
   @objc private func diagnosticsWindow() { MainActor.assumeIsolated { Diagnostics.shared.show() } }
   @objc private func alertWindow() { MainActor.assumeIsolated { HardwareAlerts.shared.show() } }
+  @objc private func pillWindow() { MainActor.assumeIsolated { QuotaDashboard.showPillSettings() } }
+  @objc private func collectionWindow() { MainActor.assumeIsolated { BackgroundCollection.shared.show() } }
+  @objc private func resultsWindow() { MainActor.assumeIsolated { WorkflowResults.show() } }
+  @objc private func profileWindow() { MainActor.assumeIsolated { ProfilePicker.show() } }
+  @objc private func appWindow() { MainActor.assumeIsolated { AppActivity.show() } }
+  @objc private func archiveWindow() { MainActor.assumeIsolated { ConversationArchive.show() } }
+  @objc private func sessionWindow() { MainActor.assumeIsolated { UsageMetadata.show() } }
   @objc private func quotaWindow() { MainActor.assumeIsolated { QuotaDashboard.show() } }
   @objc private func updateWindow() { MainActor.assumeIsolated { AppUpdates.shared.show() } }
 
@@ -542,7 +560,7 @@ final class LiveApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
   @objc private func openStats() {
     let selected = Widget(rawValue: tabs.selectedSegment) ?? .cpu
     popover.close()
-    Dashboard.show(metric: selected)
+    Dashboard.show(metric: selected, home: true)
   }
   #if OPS_TEST
     func testLayout() {

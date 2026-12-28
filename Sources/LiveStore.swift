@@ -64,7 +64,7 @@ final class LiveStore {
       guard let self else { return }
       autoreleasepool {
         var data = self.source.read()
-        if Date().timeIntervalSince1970 - (number(self.sensors, "sensors_at") ?? 0) < 15 {
+        if (0..<15).contains(Date().timeIntervalSince1970 - (number(self.sensors, "sensors_at") ?? 0)) {
           data.merge(self.sensors) { $1 }
         }
         self.history.append(data)

@@ -9,6 +9,11 @@ observation time in one private snapshot at
 It does not save the original input, account identifiers, prompts, project
 paths or transcripts. The helper does not make network requests.
 
+The helper and the app reader have separate controls. Claude Code can invoke
+the helper while the dashboard is closed or Ops Local has quit. The helper
+keeps writing until you change Claude Code’s status-line configuration.
+Session activity has its own folder selection and never needs this helper.
+
 ## Setup
 
 Put Ops Local in a stable location. Open **Status line…** under Claude Code or
@@ -32,10 +37,14 @@ profile and the default profile keeps its own snapshot. Copy a new setting if
 you move the app or want Claude Code to send its status to a different profile.
 
 Start a new Claude Code session. After your next ordinary response, the status
-line should show any available quota percentages. Reopen the Ops Local dashboard
-to see the latest reading. A plain “Claude Code” line means the input did not
+line should show any available quota percentages. In the 0.10.0 local preview,
+right-click a meter, open **Automatic checks…** and enable **Claude** in the
+same profile. This reads the snapshot immediately and at your chosen interval.
+Open **AI usage** to inspect a reported window. The 0.8.0 download uses the
+dashboard’s existing status-line display. A plain “Claude Code” line means the input did not
 include a usable window. Some accounts do not expose these fields. Expired
-readings are hidden. If you switch accounts, the last reading can remain until
+limits cannot show a current balance. Preview readings also become stale
+after 15 minutes without a new status-line observation. If you switch accounts, the last reading can remain until
 your new account provides usage or the old window expires.
 
 ## Keep an existing status line
@@ -57,5 +66,9 @@ the input to disk. Your existing script still has its usual access.
 
 ## Disconnect
 
-Restore your previous status line command or remove the optional statusLine
-property. Delete `claude-limits.json` to clear the last saved reading.
+Turn off **Claude** in **Automatic checks…** if available. Restore your
+previous status line command or remove the optional `statusLine` property
+in Claude Code. Restart Claude Code sessions that still use the old command.
+Delete `claude-limits.json` from the matching profile to clear the snapshot.
+If you enabled quota history, turn it off and confirm clearing saved peaks
+to remove that profile’s stored peaks across all providers.

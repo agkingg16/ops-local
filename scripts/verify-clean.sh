@@ -92,7 +92,13 @@ if [[ -x scripts/install-local.sh ]]; then
         profile="$work/home/Library/Application Support/Ops Local/Profiles/handoff-check"
         mkdir -p "$profile"
         printf 'existing history marker\n' > "$profile/history-marker"
+        printf '%s\n' '{"history":true,"pill":false,"limit":10080}' > "$profile/quota-display.json"
+        printf '%s\n' '{"claude":{"enabled":false,"minutes":5}}' > "$profile/collection.json"
+        printf '%s\n' '{"setupGuideCompleted":true}' > "$profile/onboarding.json"
+        printf '%s\n' '[]' > "$profile/archive.json"
+        (cd "$profile" && shasum -a 256 ./*.json) > "$work/before-upgrade.sha256"
         isolated scripts/install-local.sh --upgrade --no-open
+        (cd "$profile" && shasum -a 256 -c "$work/before-upgrade.sha256")
         [[ $(stat -f '%i' "$target") != "$before" ]]
         [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$target/Contents/Info.plist") == "$source_version" ]]
         backups=("$applications"/.ops-local-previous.*/Ops\ Local.app)

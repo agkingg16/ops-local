@@ -7,6 +7,25 @@ enum Dashboard {
   @MainActor private static var window: NSWindow?
   @MainActor private static let model = DashboardModel()
 
+  @MainActor static func clearQuota(_ source: QuotaSource) {
+    switch source {
+    case .codex: model.usage = nil; model.codexError = nil
+    case .gemini: model.gemini = nil; model.geminiError = nil
+    case .claude: model.claude = nil
+    default: break
+    }
+  }
+
+  @MainActor static func checkQuota(_ source: QuotaSource, approved: ApprovedTool) {
+    switch source {
+    case .codex: model.checkCodex(approved: approved)
+    case .gemini: model.checkGemini(approved: approved)
+    default: break
+    }
+  }
+
+  @MainActor static func applyClaude(_ value: CodexUsage?) { model.claude = value }
+
   @MainActor static func openConnections() {
     if !DashboardPreferences.shared.layout.showAI {
       DashboardPreferences.shared.change { $0.showAI = true }
@@ -15,9 +34,10 @@ enum Dashboard {
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { model.showAIOptions() }
   }
 
-  static func show(metric: Widget) {
+  static func show(metric: Widget, home: Bool = false) {
     let id = metric.rawValue
     DispatchQueue.main.async {
+      model.home = home
       let tiles = DashboardPreferences.shared.layout.tiles
       let requested = Widget(rawValue: id) ?? .cpu
       model.metric = tiles.contains(requested) ? requested : (tiles.first ?? .cpu)
@@ -356,6 +376,7 @@ private enum DashboardSection: Hashable {
 }
 
 @MainActor private final class DashboardModel: ObservableObject {
+  @Published var home = false
   @Published var chart: History.Chart
   @Published var rangeSaveFailed = false
   // A session-local stack preserves the exact route back across sleeping periods.
@@ -395,7 +416,10 @@ private enum DashboardSection: Hashable {
     scrollRequests.send(.quickStart)
   }
 
-  func showAIOptions() { scrollRequests.send(.connections) }
+  func showAIOptions() {
+    home = false
+    DispatchQueue.main.async { self.scrollRequests.send(.connections) }
+  }
 
   func finishQuickStart() { setSetupCompleted(true) }
 
@@ -455,9 +479,7 @@ private enum DashboardSection: Hashable {
           next.previous[alias] = next.previous[key]
         }
         let samples = next
-        let claude = ClaudeStatus.latest()
         DispatchQueue.main.async {
-          self.claude = claude
           self.chart = samples
           self.pending = false
         }
@@ -472,56 +494,62 @@ private enum DashboardSection: Hashable {
     }
   }
 
-  func checkGemini() {
-    guard !checkingGemini else { return }
-    checkingGemini = true
+  func checkGemini(approved: ApprovedTool? = nil) {
+    let collector = BackgroundCollection.shared
+    guard !checkingGemini, let token = collector.begin(.gemini) else { return }
     geminiError = nil
     gemini = nil
-    guard let command = Connections.shared.executable(.agy) else {
-      checkingGemini = false
-      QuotaDashboard.failed(.gemini)
-      geminiError = "Antigravity is unavailable. Open Antigravity Setup or choose the agy executable."
+    guard let command = approved?.file ?? Connections.shared.executable(.agy) else {
+      let message = "Antigravity is unavailable. Open Antigravity Setup or choose the agy executable."
+      if collector.finish(.gemini, token, usage: nil, error: message) { geminiError = message }
       return
     }
+    checkingGemini = true
     let selection = Connections.shared.selection(.agy)
-    GeminiStatus.read(executable: command, explicitSelection: selection != nil) {
-      [weak self] result in
+    GeminiStatus.read(executable: command, explicitSelection: approved?.explicitSelection ?? (selection != nil)) { [weak self] result in
       self?.checkingGemini = false
-      guard selection == Connections.shared.selection(.agy) else { return }
+      guard selection == Connections.shared.selection(.agy),
+            approved.map({ command.resolvingSymlinksInPath().path == $0.canonical }) ?? true else {
+        collector.finish(.gemini, token, usage: nil, error: "Tool selection changed")
+        return
+      }
       switch result {
-      case .success(let usage):
-        self?.gemini = usage
-        QuotaDashboard.record(.gemini, usage)
+      case .success(let reading):
+        if collector.finish(.gemini, token, usage: reading, error: "") { self?.gemini = reading }
       case .failure(let error):
-        self?.geminiError = error.localizedDescription
-        QuotaDashboard.failed(.gemini)
+        if collector.finish(.gemini, token, usage: nil, error: error.localizedDescription) {
+          self?.geminiError = error.localizedDescription
+        }
       }
     }
   }
 
-  func checkCodex() {
-    guard !checking else { return }
-    checking = true
+  func checkCodex(approved: ApprovedTool? = nil) {
+    let collector = BackgroundCollection.shared
+    guard !checking, let token = collector.begin(.codex) else { return }
     codexError = nil
     usage = nil
-    guard let command = Connections.shared.executable(.codex) else {
-      checking = false
-      QuotaDashboard.failed(.codex)
-      codexError = "Codex is unavailable. Open Codex Setup or choose its installation."
+    guard let command = approved?.file ?? Connections.shared.executable(.codex) else {
+      let message = "Codex is unavailable. Open Codex Setup or choose its installation."
+      if collector.finish(.codex, token, usage: nil, error: message) { codexError = message }
       return
     }
+    checking = true
     let selection = Connections.shared.selection(.codex)
-    CodexConnector.read(executable: command, explicitSelection: selection != nil) {
-      [weak self] result in
+    CodexConnector.read(executable: command, explicitSelection: approved?.explicitSelection ?? (selection != nil)) { [weak self] result in
       self?.checking = false
-      guard selection == Connections.shared.selection(.codex) else { return }
+      guard selection == Connections.shared.selection(.codex),
+            approved.map({ command.resolvingSymlinksInPath().path == $0.canonical }) ?? true else {
+        collector.finish(.codex, token, usage: nil, error: "Tool selection changed")
+        return
+      }
       switch result {
-      case .success(let usage):
-        self?.usage = usage
-        QuotaDashboard.record(.codex, usage)
+      case .success(let reading):
+        if collector.finish(.codex, token, usage: reading, error: "") { self?.usage = reading }
       case .failure(let error):
-        self?.codexError = error.localizedDescription
-        QuotaDashboard.failed(.codex)
+        if collector.finish(.codex, token, usage: nil, error: error.localizedDescription) {
+          self?.codexError = error.localizedDescription
+        }
       }
     }
   }
@@ -612,9 +640,9 @@ private struct DashboardView: View {
               }
               Text("Monitoring works offline. This profile keeps numeric history until you clear it. AI is optional.")
                 .fixedSize(horizontal: false, vertical: true)
-              Divider()
-              MeterPicker(meters: model.meters)
-              Divider()
+              DisclosureGroup("Choose menu bar meters") {
+                MeterPicker(meters: model.meters).padding(.top, 5)
+              }
               Text("Click a meter to inspect it. Right-click to change your choices or quit Ops Local.")
                 .font(.callout).foregroundStyle(.secondary)
               HStack {
@@ -635,6 +663,9 @@ private struct DashboardView: View {
             Label("History isn’t saving. Live meters continue. Open Diagnostics for details.",
               systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
           }
+          if model.home {
+            HomeHub { model.home = false }
+          } else {
           pageControls
           HStack(spacing: 6) {
             if let error = model.failure {
@@ -687,6 +718,7 @@ private struct DashboardView: View {
           if layout.showAI {
             VStack(alignment: .leading, spacing: 12) {
               Text("Optional AI connections").font(.headline)
+            Button("Automatic checks…") { BackgroundCollection.shared.show() }
               Text(
                 "Use your signed-in tools. A saved path applies to this Mac, including Ask AI for Codex and Claude Code. Checking usage never sends a question."
               )
@@ -705,7 +737,7 @@ private struct DashboardView: View {
               if let snapshot = model.claude {
                 windows(snapshot)
               } else {
-                Text("No local usage snapshot. Connect your Claude Code status line.")
+                Text("No current reading. Set up the status line and enable Claude in Automatic checks.")
                   .font(.callout).foregroundStyle(.secondary)
               }
               Divider()
@@ -713,6 +745,7 @@ private struct DashboardView: View {
               Text("In Ask AI, choose Local model to connect to a chat server running on this Mac.")
                 .font(.callout).foregroundStyle(.secondary)
             }.panelStyle().id(DashboardSection.connections)
+          }
           }
         }
         .padding(.horizontal, 22)
@@ -727,18 +760,6 @@ private struct DashboardView: View {
     }
     .onChange(of: layout.tiles) { _, tiles in
       if !tiles.contains(model.metric) { model.metric = tiles.first ?? .cpu }
-    }
-    .onChange(of: connections.paths) { old, new in
-      if old["codex"] != new["codex"] {
-        model.usage = nil
-        model.codexError = nil
-        QuotaDashboard.failed(.codex)
-      }
-      if old["agy"] != new["agy"] {
-        model.gemini = nil
-        model.geminiError = nil
-        QuotaDashboard.failed(.gemini)
-      }
     }
     .background(Color(nsColor: .windowBackgroundColor))
     .frame(minWidth: 680, minHeight: 510)
@@ -778,8 +799,8 @@ private struct DashboardView: View {
 
   private var dashboardTools: some View {
     HStack(spacing: 8) {
-      Button { preferences.show() } label: { Label("Customize", systemImage: "slider.horizontal.3") }
-        .help("Customize dashboard")
+      Button { preferences.show() } label: { Label("Mac layout", systemImage: "slider.horizontal.3") }
+        .help("Customize hardware tiles in This Mac")
       Button { Diagnostics.shared.show() } label: { Label("Diagnostics", systemImage: "stethoscope") }
         .help("Live diagnostics")
       Button { HardwareAlerts.shared.show() } label: { Label("Alerts", systemImage: "bell") }
@@ -817,7 +838,15 @@ private struct DashboardView: View {
 
   private var header: some View {
     HStack {
-      Text("This Mac").font(.largeTitle.bold())
+      Picker("Dashboard", selection: $model.home) {
+        Text("Home").tag(true)
+        Text("This Mac").tag(false)
+      }.labelsHidden().pickerStyle(.segmented).frame(width: 157)
+      if model.home {
+        Spacer()
+        Button { AIWindow.show() } label: { Label("Ask AI", systemImage: "sparkles") }
+          .buttonStyle(.borderedProminent).keyboardShortcut("j")
+      } else {
       Spacer()
       Picker("History range", selection: $model.hours) {
         Text("1 hour").tag(1)
@@ -860,6 +889,7 @@ private struct DashboardView: View {
       } label: {
         Label("History options", systemImage: "ellipsis.circle")
       }.menuStyle(.borderlessButton).menuIndicator(.hidden).labelStyle(.iconOnly).fixedSize()
+      }
     }
     .padding(.horizontal, 22)
     .padding(.top, 22)
@@ -867,8 +897,9 @@ private struct DashboardView: View {
 
   private func metricButton(_ item: Widget) -> some View {
     let selected = item == model.metric
-    let tint = Color(nsColor: item.color)
-    let value = item.display(model.chart.latest.flatMap { number($0, item == .network && layout.sent ? "upload" : item.route) })
+    let raw = model.chart.latest.flatMap { number($0, item == .network && layout.sent ? "upload" : item.route) }
+    let value = item.display(raw)
+    let tint = raw == nil || value == "—" ? Color.secondary : Color(nsColor: item.color)
     return Button {
       model.metric = item
     } label: {
@@ -894,7 +925,7 @@ private struct DashboardView: View {
     .buttonStyle(.plain)
     .accessibilityLabel(title(item) + ", " + (value == "—" ? "Unavailable" : value))
     .accessibilityAddTraits(selected ? .isSelected : [])
-    .help("Chart " + title(item))
+    .help("Chart " + title(item) + (raw == nil ? " · No reading" : ""))
   }
 
   @ViewBuilder private func provider(geminiMode: Bool) -> some View {

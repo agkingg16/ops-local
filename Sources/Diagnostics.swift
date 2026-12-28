@@ -9,6 +9,7 @@ import SwiftUI
   private(set) var available = Set<Widget>()
   private(set) var sentAvailable = false
   @Published private(set) var writeFailed = false
+  private(set) var confirmedAt: Date?
   private(set) var failedAt: Date?
   private var window: NSWindow?
 
@@ -17,6 +18,7 @@ import SwiftUI
     sensorsAt = number(row, "sensors_at").map(Date.init(timeIntervalSince1970:))
     available = Set(Widget.allCases.filter { number(row, $0.route) != nil })
     sentAvailable = number(row, "upload") != nil
+    if row["recorded"] as? Bool == true { confirmedAt = sampleAt }
     if let saved = row["recorded"] as? Bool, writeFailed == saved {
       if !saved { failedAt = Date() }
       writeFailed = !saved
@@ -60,6 +62,7 @@ import SwiftUI
 
 private struct DiagnosticView: View {
   @ObservedObject var state: Diagnostics
+  @ObservedObject var checks = BackgroundCollection.shared
   @ObservedObject var connections = Connections.shared
 
   var body: some View {
@@ -86,10 +89,28 @@ private struct DiagnosticView: View {
           if state.writeFailed {
             Label("Couldn’t save history. Check free space and profile permissions. Ops Local will retry.",
               systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+          } else if state.confirmedAt == nil {
+            Text("Waiting for the first confirmed recording")
+          } else if !(0..<10).contains(Date().timeIntervalSince(state.confirmedAt ?? .distantPast)) {
+            Text("Recording status delayed · check live samples").foregroundStyle(.orange)
           } else if let date = state.failedAt {
             Text("Recording recovered after a failure at \(date.formatted(date: .abbreviated, time: .standard)).")
           } else {
-            Text(state.sampleAt == nil ? "Waiting for the first write" : "No write errors reported this session")
+            Text("Recorder responding · no errors reported this session")
+          }
+          Divider()
+          HStack {
+            Text("Automatic limits").font(.headline)
+            Spacer()
+            Button("Manage…") { checks.show() }
+          }
+          if !checks.warning.isEmpty { Text(checks.warning).foregroundStyle(.orange) }
+          ForEach(BackgroundCollection.sources) { source in
+            HStack {
+              Text(source == .gemini ? "Antigravity" : source.title)
+              Spacer()
+              Text(checks.status(source, now: Date())).multilineTextAlignment(.trailing).foregroundStyle(.secondary)
+            }
           }
           Divider()
           Text("Optional AI tools").font(.headline)
@@ -114,13 +135,15 @@ extension Diagnostics {
   static func check() {
     let test = Diagnostics()
     let now = Date(timeIntervalSince1970: 100)
+    test.update(["at": 99, "sensors_at": 101, "cpu_temp_c": 50])
+    precondition(test.confirmedAt == nil && test.status(.temperature, now: now) == "No recent sensor read")
     test.update(["at": 99, "cpu": 0, "sensors_at": 80, "cpu_temp_c": 50, "recorded": false])
     precondition(test.writeFailed && test.status(.cpu, now: now) == "Measured")
     precondition(test.status(.temperature, now: now) == "No recent sensor read")
     precondition(test.status(.gpu, now: now) == "Unavailable")
     precondition(test.status(.cpu, now: now.addingTimeInterval(10)) == "Delayed")
     test.update(["at": 100, "recorded": true, "upload": 0])
-    precondition(!test.writeFailed && test.failedAt != nil)
+    precondition(!test.writeFailed && test.failedAt != nil && test.confirmedAt == now)
     precondition(test.status(.network, now: now) == "Receive rate unavailable")
   }
 }

@@ -92,21 +92,72 @@ enum LocalChatChecks {
     status: String = "200 OK",
     headers: [String] = [],
     body: Data,
-    expectedError: LocalChat.Failure? = nil
+    expectedError: LocalChat.Failure? = nil,
+    expectedTokens: LocalChat.Tokens? = nil
   ) async throws -> Data {
     let stub = try Stub()
     let client = try LocalChat(port: stub.port, model: "local/example:latest")
     let server = Task.detached { try stub.serve(status: status, headers: headers, body: body) }
     do {
-      let reply = try await client.send("Synthetic question 🌱")
-      precondition(expectedError == nil && reply == "Synthetic answer")
+      let reply = try await client.sendWithUsage("Synthetic question 🌱")
+      precondition(expectedError == nil && reply.text == "Synthetic answer" && reply.tokens == expectedTokens)
     } catch let error as LocalChat.Failure {
       precondition(error == expectedError, "Unexpected error category for \(status): \(error), expected \(String(describing: expectedError))")
     }
     return try await server.value
   }
 
+  @MainActor static func counts() async throws {
+    typealias Tokens = LocalChat.Tokens
+    func response(_ usage: String) -> Data {
+      Data(#"{"choices":[{"message":{"role":"assistant","content":"Synthetic answer"}}],"usage":\#(usage)}"#.utf8)
+    }
+    let counts = Tokens(input: 13, output: 9)
+    let valid = response(#"{"prompt_tokens":13,"completion_tokens":9,"total_tokens":22}"#)
+    _ = try await exercise(body: valid, expectedTokens: counts)
+    _ = try await exercise(body: response(#"{"prompt_tokens":0,"completion_tokens":0}"#),
+                           expectedTokens: Tokens(input: 0, output: 0))
+    _ = try await exercise(body: response(#"{"completion_tokens":42}"#),
+                           expectedTokens: Tokens(input: nil, output: 42))
+    _ = try await exercise(body: response(#"{"prompt_tokens":-4,"completion_tokens":9}"#))
+    for bad in [#"{"prompt_tokens":-1}"#, #"{"prompt_tokens":1,"completion_tokens":false}"#,
+        #"{"prompt_tokens":true,"completion_tokens":2}"#, #"{"prompt_tokens":"3"}"#,
+        #"{"prompt_tokens":9.6}"#, #"{"prompt_tokens":1,"completion_tokens":5,"total_tokens":7}"#,
+        #"{"prompt_tokens":9223372036854775808}"#,
+        #"{"prompt_tokens":9223372036854775807,"completion_tokens":1}"#,
+        #"{"prompt_tokens":4,"total_tokens":0}"#, #"{"prompt_tokens":0,"total_tokens":false}"#,
+        #"{"total_tokens":42}"#, #"{"completion_tokens":null}"#, "null", "[]"] {
+      precondition(Tokens.reported(in: response(bad)) == nil, "Expected unavailable counts for \(bad)")
+    }
+    let tracker = LocalModelUsage.shared
+    let now = Date(timeIntervalSince1970: 1800000000)
+    let end = now.addingTimeInterval(1)
+    let summary = { @MainActor in LocalModelUsage.summary(from: now, to: end) }
+    precondition(summary() == nil && !tracker.enabled)
+    let disabled = tracker.session
+    tracker.setEnabled(true)
+    tracker.record(counts, session: disabled, at: now)
+    precondition(summary()?.contains("No replies") == true)
+    let ticket = tracker.session
+    tracker.record(counts, session: ticket, at: now)
+    tracker.record(counts, session: ticket, at: end)
+    tracker.record(nil, session: ticket, at: now)
+    tracker.record(Tokens(input: 5, output: nil), session: ticket, at: now)
+    precondition(summary()?.contains("13 input tokens · 9 output · 1/3 replies counted") == true)
+    tracker.setEnabled(false)
+    precondition(summary() == nil)
+    tracker.setEnabled(true)
+    tracker.record(counts, session: ticket, at: now)
+    precondition(summary()?.contains("No replies") == true)
+    tracker.record(Tokens(input: Int.max, output: 0), session: tracker.session, at: now)
+    tracker.record(counts, session: tracker.session, at: now)
+    precondition(summary()?.contains("too large") == true)
+    tracker.setEnabled(false)
+    print("Optional local counts passed validation, partial replies, session reset, bounds and overflow checks.")
+  }
+
   static func main() async throws {
+    try await counts()
     for port in [0, -1, 65536] {
       do { _ = try LocalChat(port: port, model: "fixture"); fatalError("Port accepted") }
       catch LocalChat.Failure.port {}

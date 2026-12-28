@@ -4,8 +4,9 @@ Watch CPU, memory, storage, graphics, network and battery from your Mac’s menu
 
 **[Download Ops Local for Mac](https://github.com/agkingg16/ops-local/releases/download/v0.8.0/Ops-Local-0.8.0-arm64.zip)** · Apple silicon · macOS 14 or newer · [MIT](LICENSE)
 
-**0.9.0 local preview** · The public download above is 0.8.0. Build this
-checkout to try Timeline, Git activity and automatic profile reports.
+**0.10.0 local preview** · The download above is 0.8.0. [Build this checkout](#build-on-your-mac)
+to try Home, customizable quota gauges, opt-in background checks, session
+and app activity, workflow results, Timeline, Git activity and reports.
 
 ## Install the Mac app
 
@@ -44,6 +45,131 @@ to optional AI tools separately before connecting them in Ops Local.
 
 To keep a ZIP for the Mac where you built it, run `./scripts/package.sh` and
 open `dist`. The source tests are available separately as `./scripts/test.sh`.
+
+## What to try in the 0.10.0 local preview
+
+The following sections describe this checkout. Some controls will be missing
+if you installed the [0.8.0 download](#install-the-mac-app). Build the preview
+on your Mac to try them. All the optional readers below run inside Ops Local.
+Closing the dashboard leaves them running. Quitting that profile stops its
+checks. The Claude Code status line is a separate command that Claude Code
+can still invoke.
+
+### Start with Home
+
+Right-click a meter, choose **Open dashboard**, then select **Home** beside
+**This Mac**. Use **Widgets** to show or hide AI sessions, Limits now, Git
+activity, This Mac, App activity and Workflow results. Keep at least one.
+**Show all** restores visibility. Click a summary to open its details.
+Hiding a widget leaves its source settings alone.
+
+**Today** starts at local midnight. **This week** starts on Monday at local
+midnight. **Limits now** always shows current readings. Press **⌘K** and type
+`tokens today`, `How many commits this week?` or `CPU`. The words `today` and
+`week` change the selected period. Clearing the query leaves the period in
+place. Other keywords filter visible summaries. Press Return when one match
+remains to open it. Searches stay on this Mac. **Ask AI** is a separate action.
+
+Refresh the overview with **⌘R**. It refreshes about once a minute while
+active. Home uses available readings and can recount selected Git folders.
+Refreshing Home does not force a provider check or a transcript scan.
+
+### Choose what runs in the background
+
+Right-click a menu bar meter to open these controls. Start with one source.
+Look at its last check and any warnings before interpreting the totals.
+
+| Control | First action | While the profile runs |
+| --- | --- | --- |
+| Automatic checks… | Enable individual providers | Immediately, then every 1, 5, 10, 15, 30 or 60 minutes |
+| Session activity… | Select a provider and folder, then turn on **Collect while open** | Immediately, then every 5, 15 or 60 minutes |
+| App activity… | Choose local apps, then **Start sampling** | Every 5, 15 or 30 seconds |
+| Workflow results… | Choose a folder and confirm **Enable checks** | Immediately, then every 1, 5, 15, 30 or 60 minutes |
+| Reports… | Enable daily or weekly snapshots | Checks for completed periods about every five minutes |
+
+These settings are independent. A slower cadence can leave gaps. Sleeping
+or quitting the Mac can also leave gaps. To start the default profile at
+login, choose **Open at Login** in the meter’s right-click menu.
+
+### Inspect session totals and estimated costs
+
+In **Session activity**, choose Claude Code or Codex. Press **⇧⌘G** in the
+folder picker to enter `~/.claude/projects` or `~/.codex/sessions`, or choose
+your own corresponding local folder. Select only a folder you control.
+After enabling collection, use **Read now** for an extra scan. Group by model
+or project, filter labels, and select 24 hours, 7 days or 30 days.
+
+- Claude Code counts distinct assistant message IDs and includes reported
+  cache reads and writes in input tokens. Codex counts the last response at
+  distinct cumulative checkpoints. Neither reader reconstructs missing usage.
+- Counts require both input and output. Missing model or project names
+  appear as unknown. Working folders with equal final names are grouped.
+  Sessions and tokens cannot establish who authored a commit.
+- Choose **Set rate** beside a model and enter effective input and output
+  rates in USD per million tokens. Use **Edit rate** to change or clear them.
+  The estimate applies the current rates to all visible dates. Check the priced event count before comparing with a bill.
+
+The scanner uses recognized local JSONL files from the last 30 days. Each
+pass is bounded to 24,000 directory entries, 4,096 candidate files, 128 MiB
+of new reads and 100,000 events, with a ten-second budget. Records over 2 MiB,
+incomplete final lines, unsupported formats and skipped files can leave totals
+partial. Raw logs may contain private messages. See [Privacy](PRIVACY.md)
+before enabling this reader.
+
+### Save a conversation excerpt
+
+Right-click a meter and open **Conversation archive…**. Choose **Add text**,
+enter a title and paste the text you want to retain. Review the excerpt for
+sensitive content. Check the consent box and click **Save clipping** for each
+entry. Search titles and text inside the archive. To remove one entry,
+select it, choose **Delete clipping…** and confirm. This is a manual library. Ask AI neither saves replies into it nor uses it as context.
+
+Each profile can hold up to 100 entries. Titles allow up to 100 characters.
+Each excerpt can use up to 128 KiB of UTF-8 text, subject to a 4 MiB limit
+for the encoded archive. Entries remain in the unencrypted `archive.json`
+file until removed. See [Privacy](PRIVACY.md) for full removal instructions.
+
+### Estimate foreground app time
+
+In **App activity**, choose up to 32 applications. All copies sharing a
+selected bundle ID count. Only consecutive active samples of the same app
+contribute to the estimate. App switches, sleep, lock, gaps, and periods
+that may include 60 seconds of inactivity can leave time uncounted. Short
+visits can be missed. Select Today, 7 days or 30 days to compare sampled time.
+Use **Pause** to stop sampling and keep totals. Remove an app to clear its
+rows, or choose **Reset activity…** to stop and clear the whole selection.
+
+### Read workflow results
+
+Choose one dedicated local folder in **Workflow results**. The picker’s
+**Enable checks** button starts reading it. Your own build or test process
+must supply the files. Ops Local never executes a workflow. Write each result
+to a temporary file, then rename it to a visible name ending in
+`.ops-result.json` directly inside that folder. For example, a file named
+`build-42.ops-result.json` could contain this single UTF-8 object.
+
+```json
+{"run":"build-42","kind":"build","outcome":"passed","finished_at":1767225600}
+```
+
+Use the actual finish time in whole positive Unix seconds. A historical
+example won't appear in Home's current period. Supply exactly four keys.
+
+| Key | Accepted value |
+| --- | --- |
+| `run` | Unique ID of 1–48 ASCII letters, digits, underscores or hyphens |
+| `kind` | `build`, `test` or `automation` |
+| `outcome` | `passed`, `failed`, `partial` or `unknown` |
+| `finished_at` | Integer seconds since the Unix epoch, no later than the check |
+
+Keep files at or below 2,048 bytes. Omit logs, extra keys, escapes and nested
+data. Use a folder and files you own that others cannot write to. The scanner
+skips hidden files, subfolders and symlinks. Stay within 256 results and
+1,024 directory entries. Exceeding those limits suppresses the scan.
+Duplicate IDs are excluded and each conflicting ID counts once as unknown.
+Rejected files have no reliable date and can make period counts incomplete.
+A scan expires after one check interval. Use **Check now** to refresh,
+**Pause** to stop and **Clear** to forget the source. Original files remain.
 
 ## Make it yours
 
@@ -150,15 +276,31 @@ when discharging.
 
 ### Track AI limits
 
-Open **AI usage**. Select the five-hour or weekly window. Use **Connections**
-to check Codex or Gemini manually. Claude Code can provide readings through
-the optional [status line](CLAUDE_CODE.md). The floating pill and quota history
-are separate opt-ins. The pill can be dragged and hidden.
+Open **AI usage** and choose a reported 5-hour, daily, weekly or 30-day
+window. A 30-day limit is a fixed duration. Each provider may expose only
+some windows. Choose **Connections…** for a manual Codex or Antigravity check.
+Use **Automatic checks…** to opt into recurring checks for either CLI, the
+[Claude Code status line](CLAUDE_CODE.md) or Claude Duet’s open Usage panel.
+See the [connection guide](AI_SETUP.md) for permissions and troubleshooting.
 
-The history chart shows the highest observed percentage for each interval,
-including the current partial hour. Choose 24 hours, seven days or 30 days.
-Gaps mean there was no observation. These percentages cannot establish token
-counts or costs. Switching accounts in the same profile combines the readings.
+Readings expire at reset or after 15 minutes, whichever comes first.
+Missing, failed or expired readings cannot establish that any allowance
+remains. The weekly pace estimate assumes a constant rate and needs a known
+reset with at least a day elapsed. Duet does not supply that projection.
+
+Open **Pill settings…** and enable **Show pill**. Choose Icons, Compact or
+Expanded and show Used or Left. Select and reorder providers, change colors,
+set the warning percentage used, choose the appearance and background opacity,
+and toggle **Keep on top**. The selected limit is shared with AI usage.
+Drag the dotted handle to move the pill or use **Reset position**. Hover over
+a gauge for details and click it to open that provider. The × hides the pill.
+The pill can stay visible after closing the dashboard. Hiding it never
+disables checks or clears history.
+
+Quota history requires its own opt-in. The chart shows observed percentage
+peaks over 24 hours, seven days or 30 days, including the current partial
+hour. Gaps mean there was no observation. Peaks cannot establish token
+counts or costs. Switching accounts in the same profile combines readings.
 
 ### Check for updates
 
@@ -220,7 +362,7 @@ space. The history chart leaves missing adjusted readings blank.
 - CPU, RAM, storage, GPU, network, battery, temperature and fan meters, with recent graphs. The menu sampler runs about every two seconds and checks sensors about every five seconds.
 - Local numeric history, one sample per minute while running. The dashboard has one-hour, one-day, one-week and 30-day windows. Version 0.2.0 keeps saved samples until you explicitly clear them. Data already pruned by earlier versions cannot be recovered from the app. The dashboard menu includes Clear history.
 - Process names for the live top CPU and memory lists only. Network measurements use cumulative interface counters, never packet contents. Hardware support varies. CPU and GPU temperature keys are currently mapped for M5-family systems. Missing sensors appear as unavailable.
-- Optional AI usage. **Codex** and **Gemini via Google Antigravity** use the signed-in command-line tools on your Mac when you click Check usage. Choose a trusted installation if discovery fails. Saved paths persist across launches. Codex uses the same choice for quota and Ask AI. The Claude Code choice controls Ask AI, independently of the status-line snapshot. **Use automatic** forgets a choice. A missing saved tool fails closed. The five-hour timer comes from the reported reset deadline. A full rolling window is marked ready only while its reading is fresh. The Gemini web app has separate limits. [Claude Code setup](CLAUDE_CODE.md) uses an opt-in local status line.
+- Optional AI usage. **Codex** and **Gemini via Google Antigravity** use the signed-in command-line tools on your Mac when you click Check usage or enable automatic checks. Choose a trusted installation if discovery fails. Saved paths persist across launches. Codex uses the same choice for quota and Ask AI. The Claude Code choice controls Ask AI, independently of the status-line snapshot. **Use automatic** forgets a choice. A missing saved tool fails closed. The five-hour timer comes from the reported reset deadline. A full rolling window is marked ready only while its reading is fresh. The Gemini web app has separate limits. [Claude Code setup](CLAUDE_CODE.md) uses an opt-in local status line.
 - **Ask AI** previews a request before sending it to Codex, Claude Code or a local model. A CPU and memory summary is optional. Use Copy for another AI to handle other services yourself. Check usage and Ask AI are separate. Only Ask AI submits a prompt, which can use allowance or incur charges. Some CLI versions and organization policies may block these features.
 
 Read [Privacy](PRIVACY.md) for storage and removal instructions. No developer's personal dashboard, login, database, conversation archive or external integrations are needed.
@@ -233,6 +375,15 @@ Local uses the chat completions endpoint on 127.0.0.1. The local connection
 expects an endpoint that accepts requests without an API key. Settings are
 entered per Ask window. Review the message and click **Send to local model**
 to make a request. Each request starts a fresh conversation.
+
+After a local reply, Ops Local shows the input and output token counts the
+server reported. A missing or inconsistent count can show as unavailable
+while the answer remains visible. **Count tokens until I quit Ops Local**
+is off by default. Enable it before sending to total new replies in this
+profile process. Only replies reporting both counts contribute. The display
+shows how many replies qualified. Home’s **AI sessions** widget also shows
+this run’s counts within the selected period. Turning the switch off or quitting clears
+the totals. Closing the Ask window alone leaves counting enabled.
 
 ## AI tools installed through NVM
 
@@ -269,7 +420,7 @@ without a Git checkout or a build. Obtain the verifier and the archive's
 SHA-256 sidecar through a trusted channel.
 
 ```sh
-python3 -B scripts/verify-preview.py Ops-Local-0.9.0-arm64-local.zip Ops-Local-0.9.0-arm64-local.zip.sha256
+python3 -B scripts/verify-preview.py Ops-Local-0.10.0-arm64-local.zip Ops-Local-0.10.0-arm64-local.zip.sha256
 ```
 
 It checks the archive entries and signatures before running the packaged
@@ -290,14 +441,21 @@ binaries separately check the notarized download with Gatekeeper.
 
 ## Profiles
 
-An optional named profile keeps its history, Quick Start, meter choices and
-selected tool paths together. From the folder containing the app, run
+From Home or a meter’s right-click menu, choose **Profiles…**. Enter a name
+and choose **Create & open**, or select **Open** beside an existing profile.
+Each runs as a separate copy with its own menu bar controls, history,
+widgets, source selections and schedules. **Already open** means you can use
+that copy’s meter. Closing the picker leaves all copies running. Quit each
+profile separately. Multiple enabled profiles can check the same signed-in
+account independently.
+
+You can also start a profile from Terminal. From the app’s folder, run
 `"./Ops Local.app/Contents/MacOS/OpsLocal" --profile rehearsal`. Profile names
 are case-insensitive and use up to 32 ASCII letters, digits, underscores or
 hyphens, beginning with a letter or digit. Launch without this argument to use
-your usual settings. Each profile has its own directory under
+your default settings. A profile named `default` is a separate named profile. Each named profile has its own directory under
 `~/Library/Application Support/Ops Local/Profiles`. Only one session can use
-the same profile at a time. Profile sessions omit Open at Login. The same
+the same profile at a time. Only the default profile offers Open at Login. The same
 macOS account still supplies installed tools and provider
 sign-in when you explicitly use a connector.
 

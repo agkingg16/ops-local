@@ -25,6 +25,14 @@ The app stores its files under `~/Library/Application Support/Ops Local/`.
   save under Ask AI → Shortcuts. It excludes answers and automatically
   attached readings. Avoid saving secrets. Remove individual entries in
   Shortcuts. Clearing hardware history leaves your saved questions intact.
+- `archive.json`, when present, holds manually saved clippings in plain text.
+  **Conversation archive… → Add text** requires consent for each save.
+  Search and delete individual items within the archive. Neither Ask AI nor
+  Home search indexes these texts. Each entry includes a title, full pasted
+  text, a generated ID and a saved date. The local format allows up to
+  100 entries, 128 KiB of text each and 4 MiB total. Treat the whole file as sensitive. It has no
+  automatic expiry. Quitting the profile and deleting this file removes
+  all of its clippings. Clearing hardware history has no effect on it.
 - `tools.json` contains absolute file paths for CLI tools you explicitly
   choose. This can include your Mac username. **Use automatic** removes
   the relevant selection. If settings are unreadable, **Reset CLI choices**
@@ -35,6 +43,48 @@ The app stores its files under `~/Library/Application Support/Ops Local/`.
 These files use local user permissions without separate app-level encryption.
 System backups may retain copies. macOS also manages preferences such as
 window placement and the optional login item.
+
+## Home and local activity readers
+
+The following controls describe the 0.10.0 local preview. Closing a window
+leaves enabled readers running. Quit each profile separately to stop its
+readers. A named profile has its own files under `Profiles/<name>/` inside
+the support folder. Profiles share the current macOS user’s permissions,
+installed tools and provider logins. Opening several profiles can repeat
+checks against the same account.
+
+Home combines current limits, session summaries, local Git counts, mean CPU,
+sampled app time and workflow counts. Search text filters visible summaries
+locally and stays in the current view. It is never submitted as an AI prompt.
+`dashboard.json` saves hidden widgets. Hiding a widget does not revoke
+source access or erase history.
+
+| File in this profile | Saved locally | Stop or remove |
+| --- | --- | --- |
+| `collection.json` | Limit check switches, intervals, approved CLI paths and selection mode | Turn off each source in **Automatic checks…**. Disabling a CLI check clears its approval there. **Use automatic** separately forgets the explicit selection in `tools.json`. |
+| `usage-claude.json`, `usage-codex.json` | Selected absolute session folder, enabled state, interval and model names with any manually entered rates | Pause to clear in-memory results. **Forget…** also removes the folder selection and rates. |
+| `app-activity.json` | Selected bundle IDs, sampling choices and estimated seconds per hour | **Pause** retains totals. Remove an app to clear its rows or **Reset activity…** to clear all selected apps and totals. |
+| `workflow-results.json` | Folder path, device and inode, enabled state and cadence | **Pause** clears the view. **Clear** removes the selection and schedule. The source files stay in place. |
+
+Session scans read JSONL bytes, which can include sensitive chat content.
+The decoder extracts metadata fields only. In memory the index can include
+timestamps, model labels, final working-folder names, hashed identifiers and
+token counts from the past 30 days. Model and project labels can reveal
+private information. Session scans never upload these files or persist a
+transcript index. Leaving files in a selected folder makes them eligible for
+a later scan. Forgetting a source does not delete original transcripts.
+
+App activity checks the foreground application and a scalar idle duration.
+Only selected bundle IDs contribute. It stores neither input events nor
+window titles. It prunes hourly rows older than 30 days when loading,
+configuring or sampling. While paused or quit, files may remain until the
+next pruning pass. Samples can miss short visits and idle transitions.
+
+Workflow checks inspect one folder’s immediate entries for
+`*.ops-result.json` files. Run IDs, result categories, outcomes and finish
+times appear in memory. A scan expires after one check interval. No commands
+are executed. Use opaque run IDs and keep logs and secrets out of filenames
+and result objects. The originating tools control source-file retention.
 
 ## Optional settings and local alerts
 
@@ -59,8 +109,8 @@ window placement and the optional login item.
 - Git starts with no folders selected. `git-projects.json` stores absolute
   paths, which can contain your username. Ops Local asks local Git for
   commit timestamps and counts them in memory. No commit subjects, authors,
-  file diffs or repository credentials are stored. Opening Timeline or Git
-  activity can read these folders. Reports only do so with Git totals enabled.
+  file diffs or repository credentials are stored. Opening Timeline, Git activity or Home with its Git
+  widget visible can read these folders. Reports only do so with Git totals enabled.
 - `reports.json` holds your choices, period boundaries, time zone, numeric
   hardware summaries and optional aggregate commit and repository counts.
   It excludes folder names and account identifiers. Reports are off by
@@ -79,23 +129,40 @@ in place. Battery time estimates and power source are live readings only.
 
 ## Optional AI features
 
-- **Check usage** starts the selected or detected Codex or Antigravity CLI.
+- **Check usage** and enabled automatic checks start the selected or detected Codex or Antigravity CLI.
   The CLI may contact OpenAI or Google using your existing sign-in. Ops Local
   requests usage limits. Readings stay in memory unless you opt into quota history. It does not send a
   chat prompt or consume reset credits during this check.
+- **Claude Duet** is a separate opt-in. It requires system-wide Accessibility
+  permission, which can give the app broader access than this feature uses.
+  The reader examines accessibility attributes of the open English Usage
+  panel for the weekly percentage. It does not scan threads, navigate the
+  app or save the panel text. Quota history can retain the percentage.
+  Turn off **Duet** in **Automatic checks…** and revoke Ops Local in macOS
+  **Privacy & Security → Accessibility** if you no longer want this access.
 - **Claude Code status line** requires [manual setup](CLAUDE_CODE.md).
   Claude Code provides its status JSON on standard input. The helper saves
   only usage percentages, reset times and observation time. It makes no
-  network request. A saved reading can outlast a change of account.
+  network request. Claude Code can run it even when Ops Local is closed
+  or automatic reading is off. A saved reading can outlast a change of account.
 - **Ask AI** sends the previewed text only when you click Send. You can
   choose to include a CPU and RAM reading. The app passes the message on
   standard input to Codex or Claude Code in an empty temporary folder. It
-  requests restricted, nonpersistent sessions and keeps no chat archive.
+  requests restricted, nonpersistent sessions. Ask AI does not automatically
+  save exchanges to the manual archive.
   The CLI can add context and contact its provider. Charges may apply.
 - **Local model** sends the preview to a server you choose on 127.0.0.1.
   Ops Local sends one text message and its model ID. The server’s own logging,
   retention and forwarding settings apply. The app keeps the port, model and
-  exchange in memory for the Ask window.
+  exchange in memory for the Ask window. The response may contain token
+  counts, which the app can display without another request. If you enable
+  **Count tokens until I quit Ops Local**, the app keeps the last 4,096
+  local reply observations in memory in this running profile. The counter
+  records timestamps and available token counts only. It excludes model IDs,
+  prompts and answers. Only complete input and output pairs add to totals.
+  Home can display these counts in AI sessions for the selected period.
+  The switch starts off on each launch. Turning it off clears observations.
+  Quitting also clears them. These actions do not change the server’s logs.
 - **Copy for another AI** places the message on the system clipboard.
   Clipboard managers and synced devices may retain it. The app does not
   automatically send a copied message.
@@ -113,7 +180,15 @@ organization retention rules can apply even when Ops Local saves no chat.
 ## Clearing data
 
 Use **Clear history** in the dashboard to delete hardware samples. Collection
-continues while the app runs. To remove the app's local files, disconnect the
-Claude Code status line if configured, disable the login item if enabled, quit
-Ops Local and delete the folder above. This does not remove provider records,
-clipboard contents or backups.
+continues while the app runs. Quota peaks, app activity, saved prompts and
+reports have separate controls. If saving a change fails, a previous setting
+may resume at launch. Resolve the warning before relying on a pause or reset.
+
+To remove one named profile, disconnect any Claude Code status line pointing
+to it, quit that copy and remove only its folder under `Profiles/`. To remove
+all profiles, first disconnect the helper and turn off **Open at Login**.
+Quit every copy and remove `~/Library/Application Support/Ops Local/`.
+That folder includes the default profile and all named profiles. Remove the
+app bundle and revoke any Accessibility permission separately. Original
+transcripts, Git folders, workflow results, exported reports, provider records,
+clipboard contents and backups are outside these controls.

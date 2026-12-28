@@ -205,6 +205,8 @@ private struct AskView: View {
   @State private var answer = ""
   @State private var notice = ""
   @State private var request: Task<Void, Never>?
+  @ObservedObject private var localUsage = LocalModelUsage.shared
+  @State private var localReplyTokens: String?
   @State private var localPort = ""
   @State private var localModel = ""
   private var pending: Bool { request != nil }
@@ -221,6 +223,7 @@ private struct AskView: View {
           question = selected
           snapshot = nil
           answer = ""
+          localReplyTokens = nil
           notice = ""
           shortcuts = false
         }
@@ -235,7 +238,7 @@ private struct AskView: View {
   }
 
   private var editor: some View {
-    VStack(alignment: .leading, spacing: 14) {
+    VStack(alignment: .leading, spacing: provider == .local ? 9 : 14) {
       HStack {
         Text("Ask AI").font(.largeTitle.bold())
         Spacer()
@@ -259,10 +262,17 @@ private struct AskView: View {
           TextField("Model ID", text: $localModel)
         }
         .disabled(pending)
-        if localChat == nil {
-          Text("Enter the port and model ID shown by your local chat server.")
-            .font(.callout).foregroundStyle(.secondary)
-        }
+        VStack(alignment: .leading, spacing: 5) {
+          if localChat == nil {
+            Text("Enter your local server’s port and model ID.").foregroundStyle(.secondary)
+          }
+          Toggle("Count tokens until I quit Ops Local", isOn: Binding(
+            get: { localUsage.enabled }, set: { localUsage.setEnabled($0) }))
+            .help("Counts only new replies reporting both token counts. Turning this off clears totals. No prompts or model IDs are kept.")
+          if let total = localUsage.totals(from: .distantPast, to: .distantFuture) {
+            Text(total + " · Turn off to clear").monospacedDigit().foregroundStyle(.secondary)
+          }
+        }.font(.callout)
       }
       Text("What would you like to know?").font(.headline)
       TextEditor(text: $question).font(.body).autocorrectionDisabled().privacySensitive().padding(5)
@@ -331,7 +341,14 @@ private struct AskView: View {
       }
       if !notice.isEmpty { Text(notice).font(.callout).foregroundStyle(.secondary) }
       Divider()
-      Text("Answer").font(.headline)
+      HStack {
+        Text("Answer").font(.headline)
+        Spacer()
+        if let localReplyTokens {
+          Text("Local model · " + localReplyTokens).font(.callout).monospacedDigit()
+            .foregroundStyle(.secondary).textSelection(.enabled)
+        }
+      }
       ScrollView {
         Text(
           verbatim: answer.isEmpty
@@ -351,6 +368,7 @@ private struct AskView: View {
     question = ""
     snapshot = nil
     answer = ""
+    localReplyTokens = nil
     notice = ""
     localPort = ""
     localModel = ""
@@ -368,10 +386,11 @@ private struct AskView: View {
     guard !pending, validPreview() else { return }
     let target = provider
     let payload = text
-    let perform: @Sendable () async throws -> String
+    let session = localUsage.session
+    let perform: @Sendable () async throws -> LocalChat.Reply
     if target == .local {
       guard let chat = localChat else { return }
-      perform = { try await chat.send(payload) }
+      perform = { try await chat.sendWithUsage(payload) }
     } else {
       guard let tool = target.tool, let command = connections.executable(tool) else {
         notice = "Choose a working \(target.rawValue) installation and sign in, or copy the message."
@@ -379,17 +398,24 @@ private struct AskView: View {
       }
       let selected = connections.selection(tool) != nil
       perform = {
-        try await AskRequest.runCLI(target, executable: command, text: payload, explicitSelection: selected)
+        let response = try await AskRequest.runCLI(target, executable: command, text: payload, explicitSelection: selected)
+        return LocalChat.Reply(text: response, tokens: nil)
       }
     }
     answer = ""
+    localReplyTokens = nil
     notice = ""
     request = Task {
       defer { if !Task.isCancelled { request = nil } }
       do {
         try Task.checkCancellation()
         let reply = try await perform()
-        if !Task.isCancelled { answer = reply }
+        guard !Task.isCancelled else { return }
+        answer = reply.text
+        if target == .local {
+          localReplyTokens = LocalChat.Tokens.label(reply.tokens)
+          localUsage.record(reply.tokens, session: session)
+        }
       } catch {
         guard !Task.isCancelled else { return }
         switch error {

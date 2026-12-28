@@ -6,6 +6,7 @@ struct DashboardLayout: Codable, Equatable {
   var hidden = Set<Int>()
   var columns = 4
   var showAI = true
+  var hiddenHome: Set<String>?
   var sent = false
   var valid: Bool {
     let ids = Set(Widget.allCases.map(\.rawValue))

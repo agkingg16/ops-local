@@ -4,7 +4,10 @@ import hashlib
 import importlib.util
 from pathlib import Path
 import plistlib
+import shutil
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 import warnings
@@ -112,6 +115,70 @@ class PreviewVerifier(unittest.TestCase):
             with self.assertRaises(verifier.InvalidPreview):
                 verifier.unpack(staged, work, "0.4.3")
             self.assertEqual(list(work.iterdir()), [staged])
+
+
+@unittest.skipUnless(sys.platform == "darwin", "The source audit uses macOS PlistBuddy")
+class DistributionAudit(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="ops-audit-")
+        self.addCleanup(temp.cleanup)
+        root = path.parents[1]
+        self.source = Path(temp.name) / "source candidate"
+        self.source.mkdir()
+        for folder in ("Sources", "Sensors", "Tests", "scripts"):
+            shutil.copytree(root / folder, self.source / folder, symlinks=True,
+                            ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
+        for name in ("LICENSE", "Info.plist", "SECURITY.md", "CONTRIBUTING.md",
+                     "README.md", "AI_SETUP.md", "CLAUDE_CODE.md", "NOTICE.md", "PRIVACY.md"):
+            shutil.copy2(root / name, self.source / name)
+
+    def audit(self, expected_error=None):
+        # Use the checkout verifier, never execute the candidate's scripts.
+        result = subprocess.run(["/bin/bash", str(path.with_name("audit.sh")), "--source", str(self.source)],
+                                text=True, capture_output=True, timeout=30)
+        if expected_error:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(expected_error, result.stderr)
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_handoff_requires_features_and_upgrade_scripts(self):
+        self.audit()
+        for name in ("Sources/HomeHub.swift", "Sources/BackgroundCollection.swift", "Sources/AppActivity.swift",
+                     "Sources/UsageMetadata.swift", "Sources/QuotaDashboard.swift", "Sources/WorkflowResults.swift",
+                     "Sources/ProfilePicker.swift", "Sources/DashboardPreferences.swift", "Sources/AppUpdates.swift", "Sources/DuetPanelReader.swift",
+                     "scripts/install-local.sh", "scripts/audit.sh", "Tests/ProfileChecks.swift"):
+            with self.subTest(name=name):
+                target = self.source / name
+                saved = target.rename(target.with_suffix(".absent"))
+                self.audit(name)
+                saved.rename(target)
+        (self.source / "Sources/Storage.swift").write_bytes(b"")
+        self.audit("Sources/Storage.swift")
+
+    def test_handoff_rejects_altered_mit_terms_or_missing_credit(self):
+        for name in ("NOTICE.md", "LICENSE"):
+            with self.subTest(name=name):
+                target = self.source / name
+                before = target.read_text()
+                target.write_text(before.replace("WITHOUT WARRANTY", "WITH WARRANTY"))
+                self.audit("MIT terms")
+                target.write_text(before.replace("Copyright (c)", "Omitted"))
+                self.audit("MIT license attribution")
+                target.write_text(before)
+
+    def test_handoff_rejects_unusable_upgrade_or_wrong_identity(self):
+        upgrade = self.source / "scripts/install-local.sh"
+        upgrade.chmod(0o600)
+        self.audit("not executable")
+        upgrade.chmod(0o700)
+        info = self.source / "Info.plist"
+        original = plistlib.loads(info.read_bytes())
+        for field, value in (("CFBundleShortVersionString", "01.0.0"),
+                             ("CFBundleIdentifier", "invalid.fixture")):
+            with self.subTest(field=field):
+                info.write_bytes(plistlib.dumps({**original, field: value}))
+                self.audit("identity or upgrade version")
 
 
 if __name__ == "__main__":
