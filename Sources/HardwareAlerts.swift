@@ -78,6 +78,12 @@ private struct AlertState {
   var active = false
   var reading: AlertInput = .missing
 
+  // Editing a threshold starts a new confirmation period. Preserve the
+  // per-meter cooldown to avoid repeating a banner after changing settings.
+  func reconfigured() -> Self {
+    Self(lastNotice: lastNotice, reading: reading)
+  }
+
   mutating func observe(_ input: AlertInput, metric: AlertMetric, rule: AlertRule) -> Bool {
     reading = input
     guard rule.enabled, case let .sample(amount, time) = input else {
@@ -199,7 +205,7 @@ final class HardwareAlerts: ObservableObject {
     changes[metric.rawValue] = rule
     do {
       try settings.save(changes)
-      states[metric] = AlertState(reading: states[metric]?.reading ?? .missing)
+      states[metric] = states[metric, default: AlertState()].reconfigured()
       failed = false
       banner?.orderOut(nil)
     } catch { failed = true }
@@ -210,7 +216,7 @@ final class HardwareAlerts: ObservableObject {
     for key in changes.keys { changes[key]?.enabled = false }
     do {
       try settings.save(changes)
-      states.removeAll()
+      states = states.mapValues { $0.reconfigured() }
       failed = false
       banner?.orderOut(nil)
     } catch { failed = true }
@@ -343,6 +349,13 @@ extension HardwareAlerts {
     precondition(!high(90, 30) && !high(95, 35) && !high(95, 35))
     precondition(!high(99, 46)) // long gap resets the hold
     precondition(!high(98, 51) && high(90, 56))
+    var edited = state.reconfigured()
+    precondition(!edited.active && edited.started == nil && edited.lastNotice == 56)
+    let lower = AlertRule(enabled: true, limit: 80)
+    for at in [60.0, 65, 70] {
+      precondition(!edited.observe(.sample(89, at), metric: .cpu, rule: lower))
+    }
+    precondition(edited.status(.cpu, rule: lower, now: 70).contains("Cooling down"))
     precondition(!high(89, 58) && state.active)
     precondition(!high(87, 60) && !state.active)
     precondition(!high(91, 62) && !high(91, 67) && !high(91, 72))

@@ -2,13 +2,11 @@
 
 Watch CPU, memory, storage, graphics, network and battery from your Mac’s menu bar. Choose the meters you want and inspect their history locally. Hardware monitoring works offline without a login.
 
-**[Download Ops Local for Mac](https://github.com/agkingg16/ops-local/releases/download/v0.7.0/Ops-Local-0.7.0-arm64.zip)** · Apple silicon · macOS 14 or newer · [MIT](LICENSE)
-
-**0.8.0 local preview** · The published download above is 0.7.0. Build this checkout for diagnostics, alerts, quota history and dashboard layouts.
+**[Download Ops Local for Mac](https://github.com/agkingg16/ops-local/releases/download/v0.8.0/Ops-Local-0.8.0-arm64.zip)** · Apple silicon · macOS 14 or newer · [MIT](LICENSE)
 
 ## Install the Mac app
 
-1. Download **Ops-Local-0.7.0-arm64.zip** above, or find it in [Releases](https://github.com/agkingg16/ops-local/releases).
+1. Download **Ops-Local-0.8.0-arm64.zip** above, or find it in [Releases](https://github.com/agkingg16/ops-local/releases).
 2. Unzip it. Quit any earlier copy and move **Ops Local.app** into **Applications** before opening it. For a user-only installation, use `~/Applications`.
 3. Open the app and choose your meters in **Quick Start**. Click a meter in the menu bar to return to the dashboard. There is no permanent Dock icon.
 

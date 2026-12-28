@@ -175,20 +175,20 @@ private final class QuotaModel: ObservableObject {
     guard readable else { return }
     var next = settings
     modify(&next)
+    guard !next.history || !needsClear else { return }
+    // Stop in memory first. A failed preferences write must not allow new
+    // observations to be saved after the user explicitly stopped recording.
+    if settings.history && !next.history {
+      settings = next
+      clearSaved()
+      return
+    }
     do {
-      // Persist opt-out before clearing data. Never resume collection when a file
-      // cannot be removed. Expose a retry for the deletion failure separately.
-      if settings.history && !next.history {
-        try JSONEncoder().encode(next).write(to: config, options: .atomic)
-        settings = next
-        clearSaved()
-        return
-      }
       try JSONEncoder().encode(next).write(to: config, options: .atomic)
       now = Date()
       let starting = !settings.history && next.history
       settings = next
-      if healthy { errorMessage = "" }
+      if healthy && !needsClear { errorMessage = "" }
       if starting { recordHistory(current.values.flatMap { $0 }) }
     } catch { errorMessage = "Couldn’t update quota settings. Check the profile folder." }
   }
@@ -198,6 +198,14 @@ private final class QuotaModel: ObservableObject {
   func clearSaved() {
     guard !settings.history else { return }
     history = QuotaHistory()
+    do {
+      try JSONEncoder().encode(settings).write(to: config, options: .atomic)
+    } catch {
+      healthy = false
+      needsClear = true
+      errorMessage = "Recording paused for this session. Couldn’t save the off setting or clear saved peaks. Retry before quitting."
+      return
+    }
     needsClear = unlink(file.path) != 0 && errno != ENOENT
     healthy = !needsClear
     errorMessage = needsClear ? "Recording stopped. Couldn’t remove quota-history.json." : ""
@@ -618,6 +626,23 @@ enum QuotaDashboard {
     try fs.removeItem(at: file)
     stopped.clearSaved()
     precondition(!stopped.needsClear && stopped.history.rows.isEmpty)
+    // A broken preference destination cannot silently re-enable writes.
+    stopped.change { $0.history = true }
+    stopped.record(.codex, usage(24), at: date)
+    let beforeStop = try Data(contentsOf: file)
+    let config = folder.appendingPathComponent("quota-display.json")
+    try fs.removeItem(at: config)
+    try fs.createDirectory(at: config, withIntermediateDirectories: false)
+    stopped.change { $0.history = false }
+    precondition(stopped.needsClear && !stopped.settings.history && stopped.history.rows.isEmpty)
+    stopped.record(.codex, usage(92), at: date)
+    stopped.change { $0.history = true }
+    let afterStop = try Data(contentsOf: file)
+    precondition(beforeStop == afterStop && !stopped.settings.history)
+    try fs.removeItem(at: config)
+    stopped.clearSaved()
+    precondition(!stopped.needsClear && !fs.fileExists(atPath: file.path))
+    precondition(!QuotaModel(folder).settings.history)
     print("AI usage passed opt-in, numeric-only storage, primary limits, peaks, expiry, failure, gaps, clearing and 30-day retention checks.")
   }
   #endif
