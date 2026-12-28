@@ -1,0 +1,175 @@
+# Ops Local
+
+A small, local-first Mac monitor with optional AI usage checks. Runs as a menu bar app on Apple Silicon. It needs no database server or cloud account for hardware monitoring.
+
+## Choose your setup
+
+- **Hardware only** works offline. Choose the meters you want in Quick Start.
+- **Hardware and AI usage** adds checks for your own installed tools. [Connection guide](AI_SETUP.md)
+- **Separate setups** use [named profiles](#profiles) to keep preferences and history apart.
+
+This preview is for Apple silicon Macs. It does not contain a hosted service,
+a business dashboard, or another user's history. [Privacy and removal](PRIVACY.md)
+
+## Build on your Mac
+
+Use Apple silicon and macOS 14 or later with a current Xcode macOS SDK selected. Extract the source ZIP, open Terminal in this folder, and run:
+
+```sh
+./scripts/install-local.sh
+```
+
+The installer builds and verifies a local copy of **Ops Local.app** in
+`~/Applications`, then opens it. Use `--no-open` to install without launching.
+Reinstalling the same verified version leaves it in place. To upgrade, quit
+Ops Local and run `./scripts/install-local.sh --upgrade` from the newer source
+folder. The installer builds and verifies the new copy before replacing the
+old app. It prints the location of the previous app bundle for rollback.
+Preferences and history live in Application Support and the installer leaves
+them in place. To roll back, quit Ops Local, move the newer app aside and
+move the retained app back to `~/Applications/Ops Local.app`.
+Hardware monitoring needs no Homebrew, Python, Node or Postgres setup. The app
+and sensor helper are self-contained and local builds are ad-hoc signed. Sign in
+to optional AI tools separately before connecting them in Ops Local.
+
+To keep a ZIP for the Mac where you built it, run `./scripts/package.sh` and
+open `dist`. The source tests are available separately as `./scripts/test.sh`.
+
+## Make it yours
+
+On first launch, **Quick start** lets you choose what appears in the menu bar.
+
+| Preset | Meters |
+| --- | --- |
+| CPU only | CPU |
+| Essentials (default) | CPU, memory, SSD |
+| Performance | CPU, memory, GPU, network |
+
+Choose any combination of the eight meters. Keep at least one so you can
+reopen the dashboard. Changes take effect immediately and stay in this
+profile. **Done** closes the guide. Reopen it from the dashboard’s ellipsis
+menu. Click a meter to inspect it, then choose **Open dashboard** for history.
+Right-click a meter to adjust the menu bar, enable Open at Login in the
+default profile, or quit.
+
+Hardware monitoring works without signing in. The first CPU reading needs
+two samples. A dash means no reading is available. For example, a desktop
+Mac usually has no battery and some laptops have no fan. The dashboard
+flags delayed samples after three minutes.
+
+Choose **Show AI options** if you want to connect your own tools. When
+Codex or Antigravity is missing, **Setup…** opens the
+[offline setup guide](AI_SETUP.md). Opening the guide does not start a tool.
+
+Version 0.1.1 keeps RAM and SSD history from older installations intact.
+New RAM readings subtract reclaimable cache and available storage includes
+macOS’s estimate of reclaimable space. The SSD detail shows raw free space
+separately. If the estimate is unavailable, the menu falls back to raw free
+space. The history chart leaves missing adjusted readings blank.
+
+## What you get
+
+- CPU, RAM, storage, GPU, network, battery, temperature and fan meters, with recent graphs. The menu sampler runs about every two seconds and checks sensors about every five seconds.
+- Local numeric history, one sample per minute while running. The dashboard has one-hour, one-day and one-week windows. Version 0.2.0 keeps saved samples until you explicitly clear them. Data already pruned by earlier versions cannot be recovered from the app. The dashboard menu includes Clear history.
+- Process names for the live top CPU and memory lists only. Network measurements use cumulative interface counters, never packet contents. Hardware support varies. CPU and GPU temperature keys are currently mapped for M5-family systems. Missing sensors appear as unavailable.
+- Optional AI usage. **Codex** and **Gemini via Google Antigravity** use the signed-in command-line tools on your Mac when you click Check usage. Choose a trusted installation if discovery fails. Saved paths persist across launches. Codex uses the same choice for quota and Ask AI. The Claude Code choice controls Ask AI, independently of the status-line snapshot. **Use automatic** forgets a choice. A missing saved tool fails closed. The five-hour timer comes from the reported reset deadline. A full rolling window is marked ready only while its reading is fresh. The Gemini web app has separate limits. [Claude Code setup](CLAUDE_CODE.md) uses an opt-in local status line.
+- **Ask AI** previews a request before sending it to Codex, Claude Code or a local model. A CPU and memory summary is optional. Use Copy for another AI to handle other services yourself. Check usage and Ask AI are separate. Only Ask AI submits a prompt, which can use allowance or incur charges. Some CLI versions and organization policies may block these features.
+
+Read [Privacy](PRIVACY.md) for storage and removal instructions. No developer's personal dashboard, login, database, conversation archive or external integrations are needed.
+
+## Connect a local model
+
+Start an OpenAI-compatible chat server you trust on this Mac. In **Ask AI**,
+choose **Local model** and enter the server’s port and exact model ID. Ops
+Local uses the chat completions endpoint on 127.0.0.1. The local connection
+expects an endpoint that accepts requests without an API key. Settings are
+entered per Ask window. Review the message and click **Send to local model**
+to make a request. Each request starts a fresh conversation.
+
+## AI tools installed through NVM
+
+Choose the trusted `codex`, `claude` or `agy` file inside the Node version’s
+`bin` folder. In the file picker use **Command-Shift-G** to enter a path
+such as `~/.nvm/versions/node/`. When the chosen tool starts with exactly
+`#!/usr/bin/env node` outside the standard CLI search paths, Ops Local
+can run it with the native `node` executable next to the selection. The
+tool itself may be an npm symlink. The sibling runtime must be a regular
+Mac executable owned by your user or root. Its directory and file cannot
+be group or world writable. Choose only a distribution you trust.
+If you switch versions or uninstall a selected tool, choose the new path.
+
+Automatic discovery keeps using its fixed system and Homebrew search
+paths. Shell profiles, nvm initialization scripts and arbitrary directories
+are never added to the child process environment. Shell-based Node
+wrappers with custom flags need a compatible runtime on the fixed path.
+
+Use **Option–Left Arrow** or **Option–Right Arrow** in an open menu panel
+to inspect past chart readings. Press **Escape** to return to the live reading.
+
+## Clean build rehearsal
+
+Run `scripts/preflight.sh` to check tool availability without installing anything.
+From a Git checkout, `scripts/verify-clean.sh` exports the committed tree and runs
+the test and packaging scripts using a temporary home and system tools. It
+extracts the local ZIP, checks the checksum and signatures, inspects both
+executables and runs the packaged `--check-install` command using disposable
+SQLite storage. The rehearsal does not require CLI logins or provider requests.
+The output stays in the reported directory inside `.build`.
+
+A recipient with Python 3 and a preview ZIP can check that exact archive
+without a Git checkout or a build. Obtain the verifier and the archive's
+SHA-256 sidecar through a trusted channel.
+
+```sh
+python3 -B scripts/verify-preview.py Ops-Local-0.5.0-arm64-local.zip Ops-Local-0.5.0-arm64-local.zip.sha256
+```
+
+It checks the archive entries and signatures before running the packaged
+SQLite and synthetic status-line checks in a private, temporary home with
+network access disabled. The ad hoc signature verifies bundle integrity.
+Publisher provenance relies on how you obtained the expected checksum.
+
+A same-Mac rehearsal cannot verify Gatekeeper behavior on another computer.
+Before distribution, use a clean Apple silicon Mac with a fresh macOS user.
+Build from source with no CLI installed, launch the dashboard, dismiss Quick
+start, check the eight meter choices and inspect history after two minutes.
+Verify that a missing AI tool offers setup and that closing Ask before Send
+leaves the provider untouched. Closing Ask during a request cancels queued
+work, closes its pipes and stops the direct CLI process Ops Local launched.
+Text already delivered to a provider remains with that provider.
+Test launch at login only after opting in, then switch it off. For release
+binaries separately check the notarized download with Gatekeeper.
+
+## Profiles
+
+An optional named profile keeps its history, Quick Start, meter choices and
+selected tool paths together. From the folder containing the app, run
+`"./Ops Local.app/Contents/MacOS/OpsLocal" --profile rehearsal`. Profile names
+are case-insensitive and use up to 32 ASCII letters, digits, underscores or
+hyphens, beginning with a letter or digit. Launch without this argument to use
+your usual settings. Each profile has its own directory under
+`~/Library/Application Support/Ops Local/Profiles`. Only one session can use
+the same profile at a time. Profile sessions omit Open at Login. The same
+macOS account still supplies installed tools and provider
+sign-in when you explicitly use a connector.
+
+## Source ZIP
+
+Run `scripts/source.sh` from the Git checkout to build the source ZIP and
+checksum from a clean commit. On a second Mac, extract the source ZIP,
+open Terminal in the extracted folder and run `scripts/install-local.sh`.
+The installer can build from the extracted files without Git history. The ZIP
+contains no local build directory, settings, user records or signed binaries.
+Run `scripts/verify-clean.sh --source-zip` to verify the ZIP against the
+committed source and build the extracted contents without Git metadata.
+
+## Packaging and release
+
+The build uses Swift, AppKit, SwiftUI, SQLite, IOKit and a bundled read-only sensor helper. Run builds from a clean checkout. The package script creates an icon, signs the helper before signing the app, inspects bundle contents, and writes a ZIP and SHA-256 checksum to dist. Test builds and local data stay outside the package.
+
+For public binary distribution, use a Developer ID Application identity that you control via the OPS_SIGN_IDENTITY environment variable. Review the [Apple distribution guide](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution). The script does not submit anything for notarization. A maintainer must notarize and staple the app, rebuild the ZIP and checksum, and verify Gatekeeper on a fresh Mac before release. Never distribute secrets or signing credentials. See [acknowledgements](NOTICE.md).
+
+## License
+
+Ops Local is released under the [MIT License](LICENSE). See the
+[third-party notices](NOTICE.md) and [contribution guide](CONTRIBUTING.md).

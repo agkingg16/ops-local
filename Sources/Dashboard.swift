@@ -1,0 +1,925 @@
+import AppKit
+import Combine
+import SwiftUI
+
+// The menu opens one reusable window. Its only automatic reads are local SQLite samples.
+enum Dashboard {
+  @MainActor private static var window: NSWindow?
+  @MainActor private static let model = DashboardModel()
+
+  static func show(metric: Widget) {
+    let id = metric.rawValue
+    DispatchQueue.main.async {
+      model.metric = Widget(rawValue: id) ?? .cpu
+      model.load()
+      if window == nil {
+        let panel = NSWindow(
+          contentRect: NSRect(x: 0, y: 0, width: 930, height: 780),
+          styleMask: [.titled, .closable, .miniaturizable, .resizable],
+          backing: .buffered, defer: false)
+        panel.title = profileName.map { "Ops Local · Profile \($0)" } ?? "Ops Local"
+        panel.isReleasedWhenClosed = false
+        panel.contentMinSize = NSSize(width: 680, height: 510)
+        panel.contentView = NSHostingView(rootView: DashboardView(model: model))
+        panel.center()
+        if profileName == nil { panel.setFrameAutosaveName("OpsLocalDashboard") }
+        window = panel
+      }
+      NSApp.activate(ignoringOtherApps: true)
+      window?.makeKeyAndOrderFront(nil)
+      // The first host CPU and network readings need two counter samples.
+      // Re-read the initial row once instead of showing a blank chart for a minute.
+      DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+        guard window?.isVisible == true, !model.confirmWipe, model.rows.count <= 1 else { return }
+        model.load()
+      }
+    }
+  }
+
+  #if OPS_TEST
+    static func testLayout() {
+      MainActor.assumeIsolated {
+        renderFixture()
+        do {
+          try testQuickStartFixture()
+          try testUsageFixture()
+        } catch { fatalError("Dashboard fixture failed: \(error)") }
+      }
+    }
+
+    @MainActor private static func testQuickStartFixture() throws {
+      let files = FileManager.default
+      let profile = files.temporaryDirectory.appendingPathComponent("OpsQuickStart-\(UUID())")
+      try files.createDirectory(at: profile, withIntermediateDirectories: false)
+      defer { try? files.removeItem(at: profile) }
+      try Onboarding.set(true, for: Onboarding.completed, profile: profile)
+      let meters = MeterSelection(directory: profile)
+      let model = DashboardModel(onboardingProfile: profile, meters: meters)
+      precondition(model.setupCompleted && meters.visible == MeterSelection.defaults)
+      var changes = 0
+      meters.didChange = { changes += 1 }
+      precondition(meters.select([.network]))
+      precondition(!meters.enabled(.network) && meters.enabled(.cpu))
+      precondition(!meters.select([]) && changes == 1)
+      precondition(MeterSelection(directory: profile).visible == [.network])
+      let other = MeterSelection(directory: profile.appendingPathComponent("missing"))
+      precondition(!other.select([.ram]) && other.saveFailed)
+      precondition(other.visible == MeterSelection.defaults && meters.visible == [.network])
+      precondition(meters.select(MeterSelection.defaults) && changes == 2)
+      let now = Date(timeIntervalSince1970: 500)
+      let row: Fields = ["at": 500, "cpu": 0]
+      precondition(SampleState.status(row, meter: .cpu, now: now) == .recent)
+      precondition(SampleState.status(row, meter: .fans, now: now) == .unavailable)
+      precondition(SampleState.status(row, meter: .cpu, now: now + 180) == .delayed)
+      precondition(SampleState.status(row, meter: .cpu, now: now - 60) == .invalidClock)
+
+      let view = NSHostingView(rootView: DashboardView(model: model))
+      let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 680, height: 510),
+        styleMask: [.titled], backing: .buffered, defer: false)
+      window.contentView = view
+
+      func scrollView(in view: NSView) -> NSScrollView? {
+        (view as? NSScrollView) ?? view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+      }
+      func wait(for condition: () -> Bool, _ issue: String) {
+        let deadline = Date.now + 2
+        repeat {
+          view.layoutSubtreeIfNeeded()
+          if condition() { return }
+          _ = RunLoop.main.run(mode: .default, before: .now + 0.02)
+        } while Date.now < deadline
+        preconditionFailure(issue)
+      }
+      wait(for: { scrollView(in: view)?.documentView != nil }, "Dashboard scroll view did not lay out")
+      guard let scroll = scrollView(in: view) else { preconditionFailure("Dashboard has no scroll view") }
+      let top = scroll.contentView.bounds.minY
+
+      model.showAIOptions()
+      wait(for: { abs(scroll.contentView.bounds.minY - top) > 100 }, "AI options did not scroll into view")
+      model.reopenQuickStart()
+      wait(for: { abs(scroll.contentView.bounds.minY - top) < 1 }, "Quick Start did not return to the top")
+      precondition(!model.setupCompleted && !Onboarding.value(Onboarding.completed, profile: profile))
+      model.showAIOptions()
+      wait(for: { abs(scroll.contentView.bounds.minY - top) > 100 }, "AI options did not scroll from Quick Start")
+      precondition(!model.setupCompleted && !Onboarding.value(Onboarding.completed, profile: profile))
+      model.finishQuickStart()
+      precondition(model.setupCompleted && Onboarding.value(Onboarding.completed, profile: profile))
+      print("Dashboard reopened Quick Start from AI options and saved completion only on Done")
+    }
+
+    @MainActor private static func testUsageFixture() throws {
+      let files = FileManager.default
+      let fixture = files.temporaryDirectory.appendingPathComponent(
+        "OpsDashboardUsage-\(UUID().uuidString)", isDirectory: true)
+      try files.createDirectory(at: fixture, withIntermediateDirectories: false)
+      defer { try? files.removeItem(at: fixture) }
+      let codex = fixture.appendingPathComponent("codex")
+      let agy = fixture.appendingPathComponent("agy")
+      let runs = fixture.appendingPathComponent("runs")
+      let reset = Int(Date.now.timeIntervalSince1970) + 3600
+      let codexScript = """
+        #!/bin/sh
+        printf 'codex\\n' >> "$(dirname "$0")/runs"
+        [ "$#" -eq 1 ] && [ "$1" = app-server ] || exit 1
+        IFS= read -r init
+        [ "$init" = '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"ops_local","version":"1.0.0"}}}' ] || exit 2
+        echo '{"id":1,"result":{}}'
+        IFS= read -r ready
+        [ "$ready" = '{"method":"initialized","params":{}}' ] || exit 3
+        IFS= read -r usage
+        [ "$usage" = '{"id":2,"method":"account/rateLimits/read","params":{}}' ] || exit 4
+        echo '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":42,"windowDurationMins":300,"resetsAt":\(reset)}}}}'
+        """
+      let agyScript = """
+        #!/bin/sh
+        printf 'agy\\n' >> "$(dirname "$0")/runs"
+        [ "$#" -eq 2 ] && [ "$1" = usage ] && [ "$2" = --json ] || exit 1
+        echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.75}]}]}}}'
+        """
+      for (file, script) in [(codex, codexScript), (agy, agyScript)] {
+        try script.write(to: file, atomically: true, encoding: .utf8)
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+      }
+      let connections = Connections.shared
+      defer { connections.reset() }
+      connections.select(.codex, file: codex)
+      connections.select(.agy, file: agy)
+      let saved = Connections()
+      precondition(saved.selection(.codex) == codex && saved.selection(.agy) == agy)
+
+      let model = DashboardModel()
+      let dashboard = NSHostingView(rootView: DashboardView(model: model))
+      dashboard.frame = NSRect(x: 0, y: 0, width: 680, height: 790)
+      dashboard.layoutSubtreeIfNeeded()
+      model.showAIOptions()
+      let guide = NSHostingView(rootView: AISetupGuide())
+      guide.layoutSubtreeIfNeeded()
+      precondition(!files.fileExists(atPath: runs.path))
+      model.checkCodex()
+      model.checkGemini()
+      let deadline = Date.now + 6
+      while (model.checking || model.checkingGemini) && Date.now < deadline {
+        _ = RunLoop.main.run(mode: .default, before: .now + 0.02)
+      }
+      precondition(!model.checking && !model.checkingGemini)
+      precondition(model.usage?.windows.map(\.usedPercent) == [42])
+      precondition(model.gemini?.windows.map(\.usedPercent) == [25])
+      let invoked = try String(contentsOf: runs, encoding: .utf8)
+      precondition(invoked.split(separator: "\n").sorted() == ["agy", "codex"])
+      for absent in [codex, agy] { try files.removeItem(at: absent) }
+      model.checkCodex()
+      model.checkGemini()
+      precondition(!model.checking && model.usage == nil)
+      precondition(!model.checkingGemini && model.gemini == nil)
+      precondition(model.codexError?.contains("Codex Setup") == true)
+      precondition(model.geminiError?.contains("Antigravity Setup") == true)
+      print("Dashboard and offline AI setup launched no tools. Explicit usage checks ran each fixture once and missing tools offered setup.")
+    }
+
+    @MainActor private static func renderFixture() {
+      let sample = DashboardModel()
+      sample.rows = (0..<45).map { i in
+        [
+          "at": Int(Date.now.timeIntervalSince1970) - i * 60,
+          "cpu": 25 + i % 11, "ram": 12.5, "free": 400.0,
+          "download": 1.4, "cpu_temp_c": 70, "battery": 86,
+        ]
+      }.reversed()
+      let view = NSHostingView(rootView: DashboardView(model: sample))
+      for width: CGFloat in [680, 930] {
+        view.frame = NSRect(x: 0, y: 0, width: width, height: 790)
+        view.layoutSubtreeIfNeeded()
+        if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+          view.cacheDisplay(in: view.bounds, to: rep)
+          precondition(rep.pixelsWide >= Int(width))
+        } else {
+          preconditionFailure("Dashboard did not render")
+        }
+      }
+      print("Rendered local dashboard at two widths")
+    }
+  #endif
+}
+
+extension Widget {
+  fileprivate var historyTitle: String {
+    ["CPU", "Memory", "SSD available", "GPU", "Received", "Battery", "CPU temp", "Fan 1"][rawValue]
+  }
+
+  fileprivate func display(_ value: Double?) -> String {
+    guard let value else { return "—" }
+    switch self {
+    case .cpu, .gpu, .battery: return String(format: "%.1f%%", value)
+    case .ram, .ssd: return String(format: "%.1f GiB", value)
+    case .temperature: return String(format: "%.1f °C", value)
+    case .network:
+      if value < 1 / 1024 { return String(format: "%.0f B/s", value * 1_048_576) }
+      return value < 1
+        ? String(format: "%.1f KiB/s", value * 1024) : String(format: "%.2f MiB/s", value)
+    case .fans: return String(format: "%.0f rpm", value)
+    }
+  }
+}
+
+private struct Reading {
+  let time: Double
+  let value: Double
+}
+
+private enum DashboardSection: Hashable {
+  case quickStart, connections
+}
+
+@MainActor private final class DashboardModel: ObservableObject {
+  @Published var rows: [Fields] = []
+  @Published var metric = Widget.cpu
+  @Published var hours = 1
+  @Published var pending = false
+  @Published var confirmWipe = false
+  @Published var claude: CodexUsage?
+  @Published var gemini: CodexUsage?
+  @Published var geminiError: String?
+  @Published var checkingGemini = false
+  @Published var failure: String?
+  @Published var checking = false
+  @Published var usage: CodexUsage?
+  @Published var codexError: String?
+  @Published private(set) var setupCompleted: Bool
+  let scrollRequests = PassthroughSubject<DashboardSection, Never>()
+  private let dbQueue = DispatchQueue(label: "local.opslocal.history", qos: .userInitiated)
+  private let onboardingProfile: URL?
+  let meters: MeterSelection
+
+  init(onboardingProfile: URL? = profileName == nil ? nil : liveState,
+       meters: MeterSelection = .shared) {
+    self.meters = meters
+    self.onboardingProfile = onboardingProfile
+    setupCompleted = Onboarding.value(Onboarding.completed, profile: onboardingProfile)
+  }
+
+  func reopenQuickStart() {
+    setSetupCompleted(false)
+    scrollRequests.send(.quickStart)
+  }
+
+  func showAIOptions() { scrollRequests.send(.connections) }
+
+  func finishQuickStart() { setSetupCompleted(true) }
+
+  private func setSetupCompleted(_ completed: Bool) {
+    do {
+      try Onboarding.set(completed, for: Onboarding.completed, profile: onboardingProfile)
+      setupCompleted = completed
+    } catch {
+      NSSound.beep()
+      fputs("Could not save Quick Start settings\n", stderr)
+    }
+  }
+
+  func load(clear: Bool = false) {
+    guard !pending else { return }
+    pending = true
+    failure = nil
+    let range = hours
+    dbQueue.async {
+      do {
+        if clear { try History.shared.wipe() }
+        let samples = try History.shared.rows(
+          hours: range, keys: Widget.allCases.map(\.route) + ["ram_adjusted", "disk_available"]
+        ).map { row in
+          var current = row
+          current["ram"] = row["ram_adjusted"]
+          current["free"] = row["disk_available"]
+          return current
+        }
+        let claude = ClaudeStatus.latest()
+        DispatchQueue.main.async {
+          self.claude = claude
+          self.rows = samples
+          self.pending = false
+        }
+      } catch {
+        DispatchQueue.main.async {
+          self.rows = []
+          self.failure =
+            clear ? "Couldn’t clear the local history." : "Couldn’t read the local history."
+          self.pending = false
+        }
+      }
+    }
+  }
+
+  func checkGemini() {
+    guard !checkingGemini else { return }
+    checkingGemini = true
+    geminiError = nil
+    gemini = nil
+    guard let command = Connections.shared.executable(.agy) else {
+      checkingGemini = false
+      geminiError = "Antigravity is unavailable. Open Antigravity Setup or choose the agy executable."
+      return
+    }
+    let selection = Connections.shared.selection(.agy)
+    GeminiStatus.read(executable: command, explicitSelection: selection != nil) {
+      [weak self] result in
+      self?.checkingGemini = false
+      guard selection == Connections.shared.selection(.agy) else { return }
+      switch result {
+      case .success(let usage): self?.gemini = usage
+      case .failure(let error): self?.geminiError = error.localizedDescription
+      }
+    }
+  }
+
+  func checkCodex() {
+    guard !checking else { return }
+    checking = true
+    codexError = nil
+    usage = nil
+    guard let command = Connections.shared.executable(.codex) else {
+      checking = false
+      codexError = "Codex is unavailable. Open Codex Setup or choose its installation."
+      return
+    }
+    let selection = Connections.shared.selection(.codex)
+    CodexConnector.read(executable: command, explicitSelection: selection != nil) {
+      [weak self] result in
+      self?.checking = false
+      guard selection == Connections.shared.selection(.codex) else { return }
+      switch result {
+      case .success(let usage): self?.usage = usage
+      case .failure(let error): self?.codexError = error.localizedDescription
+      }
+    }
+  }
+}
+
+private struct MeterPicker: View {
+  @ObservedObject var meters: MeterSelection
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack {
+        Text("Menu bar meters").fontWeight(.semibold)
+        Spacer()
+        Button("CPU only") { meters.select([.cpu]) }
+        Button("Essentials") { meters.select(MeterSelection.defaults) }
+          .help("CPU, memory and SSD")
+        Button("Performance") { meters.select([.cpu, .ram, .gpu, .network]) }
+          .help("CPU, memory, GPU and network")
+      }
+      LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .leading), count: 4),
+        alignment: .leading, spacing: 8) {
+        ForEach(Widget.allCases, id: \.rawValue) { meter in
+          Toggle(meter.title, isOn: Binding(
+            get: { meters.visible.contains(meter) },
+            set: { active in
+              var next = meters.visible
+              if active { next.insert(meter) } else { next.remove(meter) }
+              meters.select(next)
+            }))
+            .toggleStyle(.checkbox)
+            .disabled(!meters.enabled(meter))
+        }
+      }
+      if meters.saveFailed {
+        Label("Couldn’t save these meters. Your previous selection is still active.",
+          systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+      } else {
+        Text("Keep at least one meter. Changes apply immediately. A dash means no reading is available.")
+          .font(.callout).foregroundStyle(.secondary)
+      }
+    }
+  }
+}
+
+private enum SampleState {
+  case recent, delayed, unavailable, invalidClock
+
+  static func status(_ row: Fields, meter: Widget, now: Date) -> Self {
+    guard let stamp = number(row, "at"), stamp > 0 else { return .invalidClock }
+    let age = now.timeIntervalSince1970 - stamp
+    if age < -1 { return .invalidClock }
+    if age >= 180 { return .delayed }
+    return number(row, meter.route) == nil ? .unavailable : .recent
+  }
+}
+
+private struct DashboardView: View {
+  @ObservedObject var model: DashboardModel
+  @ObservedObject private var connections = Connections.shared
+  @State private var showingAISetup = false
+  @Environment(\.controlActiveState) private var activity
+
+  var body: some View {
+    ScrollViewReader { scroller in
+      ScrollView {
+        VStack(alignment: .leading, spacing: 16) {
+          Color.clear.frame(height: 0).id(DashboardSection.quickStart)
+            .accessibilityHidden(true)
+          if !model.setupCompleted {
+            VStack(alignment: .leading, spacing: 9) {
+              HStack {
+                Label("Welcome to Ops Local", systemImage: "macbook").font(.headline)
+                Spacer()
+                Button("Done", action: model.finishQuickStart)
+              }
+              Text("Monitoring works offline. This profile keeps numeric history until you clear it. AI is optional.")
+                .fixedSize(horizontal: false, vertical: true)
+              Divider()
+              MeterPicker(meters: model.meters)
+              Divider()
+              Text("Click a meter to inspect it. Right-click to change your choices or quit Ops Local.")
+                .font(.callout).foregroundStyle(.secondary)
+              HStack {
+                Button("Show AI options", action: model.showAIOptions)
+                Button("Read privacy guide") {
+                  if let url = Bundle.main.url(forResource: "PRIVACY", withExtension: "md") {
+                    NSWorkspace.shared.open(url)
+                  }
+                }
+              }
+            }.panelStyle()
+          }
+          HStack(spacing: 6) {
+            if let error = model.failure {
+              Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            } else if model.pending {
+              ProgressView().controlSize(.small)
+              Text("Reading local samples…")
+            } else if let last = model.rows.last, let ts = number(last, "at") {
+              let date = Date(timeIntervalSince1970: ts)
+              switch SampleState.status(last, meter: model.metric, now: .now) {
+              case .recent:
+                Label("Last sample \(date.formatted(date: .abbreviated, time: .standard))",
+                  systemImage: "checkmark.circle")
+              case .delayed:
+                Label("Delayed · \(date.formatted(date: .abbreviated, time: .standard))",
+                  systemImage: "clock").foregroundStyle(.orange)
+              case .unavailable:
+                Label("\(model.metric.historyTitle) unavailable in the latest sample",
+                  systemImage: "minus.circle")
+              case .invalidClock:
+                Label("Sample time unavailable", systemImage: "clock.badge.exclamationmark")
+                  .foregroundStyle(.orange)
+              }
+            } else {
+              Text("Waiting for the first local sample")
+            }
+            Spacer()
+            Label("Local history · No automatic expiry", systemImage: "internaldrive")
+          }
+          .font(.callout).foregroundStyle(.secondary)
+          LazyVGrid(
+            columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 10
+          ) {
+            ForEach(Widget.allCases, id: \.rawValue) { item in metricButton(item) }
+          }
+          TrendView(metric: model.metric, hours: model.hours, rows: model.rows)
+            .id("\(model.hours)-\(model.metric.rawValue)")
+          VStack(alignment: .leading, spacing: 12) {
+            Text("Optional AI connections").font(.headline)
+            Text(
+              "Use your signed-in tools. A saved path applies to this Mac, including Ask AI for Codex and Claude Code. Checking usage never sends a question."
+            )
+            .font(.callout).foregroundStyle(.secondary)
+            ConnectionWarning()
+            provider(geminiMode: false)
+            Divider()
+            provider(geminiMode: true)
+            Divider()
+            HStack {
+              Label("Claude Code", systemImage: "text.bubble").fontWeight(.semibold)
+              Spacer()
+              ConnectionPicker(tool: .claude)
+              Button("Status line…") { AIWindow.showSetup() }
+            }
+            if let snapshot = model.claude {
+              windows(snapshot)
+            } else {
+              Text("No local usage snapshot. Connect your Claude Code status line.")
+                .font(.callout).foregroundStyle(.secondary)
+            }
+            Divider()
+            Label("Local model", systemImage: "desktopcomputer").fontWeight(.semibold)
+            Text("In Ask AI, choose Local model to connect to a chat server running on this Mac.")
+              .font(.callout).foregroundStyle(.secondary)
+          }.panelStyle().id(DashboardSection.connections)
+        }
+        .padding(.horizontal, 22)
+        .padding(.bottom, 22)
+      }
+      .onReceive(model.scrollRequests) { section in
+        scroller.scrollTo(section, anchor: .top)
+      }
+    }
+    .safeAreaInset(edge: .top, spacing: 0) {
+      header.background(Color(nsColor: .windowBackgroundColor))
+    }
+    .onChange(of: connections.paths) { old, new in
+      if old["codex"] != new["codex"] {
+        model.usage = nil
+        model.codexError = nil
+      }
+      if old["agy"] != new["agy"] {
+        model.gemini = nil
+        model.geminiError = nil
+      }
+    }
+    .background(Color(nsColor: .windowBackgroundColor))
+    .frame(minWidth: 680, minHeight: 510)
+    .sheet(isPresented: $showingAISetup) { AISetupGuide() }
+    .alert("Clear all machine history?", isPresented: $model.confirmWipe) {
+      Button("Cancel", role: .cancel) {}
+      Button("Clear history", role: .destructive) { model.load(clear: true) }
+    } message: {
+      Text(
+        "All saved measurements in this profile will be deleted. This can’t be undone. New readings will continue to be recorded."
+      )
+    }
+    .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { _ in
+      if activity != .inactive && !model.confirmWipe { model.load() }
+    }
+  }
+
+  private var header: some View {
+    HStack {
+      Text("This Mac").font(.largeTitle.bold())
+      Spacer()
+      Picker("History range", selection: $model.hours) {
+        Text("1 hour").tag(1)
+        Text("24 hours").tag(24)
+        Text("7 days").tag(168)
+      }
+      .labelsHidden().pickerStyle(.segmented).frame(width: 236)
+      .onChange(of: model.hours) { _, _ in model.load() }
+      .disabled(model.pending)
+      Button {
+        AIWindow.show()
+      } label: {
+        Label("Ask AI", systemImage: "sparkles")
+      }.buttonStyle(.borderedProminent).keyboardShortcut("j")
+      Button {
+        model.load()
+      } label: {
+        Label("Refresh", systemImage: "arrow.clockwise")
+      }.labelStyle(.iconOnly).help("Refresh history").keyboardShortcut("r").disabled(
+        model.pending)
+      Menu {
+        Button("Quick start", action: model.reopenQuickStart)
+        Button("Privacy guide") {
+          if let url = Bundle.main.url(forResource: "PRIVACY", withExtension: "md") {
+            NSWorkspace.shared.open(url)
+          }
+        }
+        Divider()
+        Button("Clear history…", role: .destructive) { model.confirmWipe = true }
+          .disabled(model.pending)
+      } label: {
+        Label("History options", systemImage: "ellipsis.circle")
+      }.menuStyle(.borderlessButton).menuIndicator(.hidden).labelStyle(.iconOnly).fixedSize()
+    }
+    .padding(.horizontal, 22)
+    .padding(.top, 22)
+  }
+
+  private func metricButton(_ item: Widget) -> some View {
+    let selected = item == model.metric
+    let tint = Color(nsColor: item.color)
+    let value = item.display(model.rows.last.flatMap { number($0, item.route) })
+    return Button {
+      model.metric = item
+    } label: {
+      VStack(alignment: .leading, spacing: 7) {
+        Label {
+          Text(item.historyTitle)
+        } icon: {
+          Image(systemName: item.symbol).foregroundStyle(tint)
+        }.font(.callout.weight(.medium))
+        Text(value).font(.title2.weight(.semibold)).monospacedDigit().lineLimit(1)
+          .minimumScaleFactor(0.74)
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(13).contentShape(Rectangle())
+      .background(
+        selected ? tint.opacity(0.10) : Color(nsColor: .controlBackgroundColor),
+        in: RoundedRectangle(cornerRadius: 12)
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: 12)
+          .stroke(selected ? tint : Color.primary.opacity(0.08), lineWidth: selected ? 1.5 : 1))
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(item.historyTitle + ", " + (value == "—" ? "Unavailable" : value))
+    .accessibilityAddTraits(selected ? .isSelected : [])
+    .help("Chart " + item.historyTitle)
+  }
+
+  @ViewBuilder private func provider(geminiMode: Bool) -> some View {
+    let tool: LocalTool = geminiMode ? .agy : .codex
+    let name = geminiMode ? "Antigravity" : "Codex"
+    let unavailable = !connections.unreadable && connections.executable(tool) == nil
+    let busy = geminiMode ? model.checkingGemini : model.checking
+    let error = geminiMode ? model.geminiError : model.codexError
+    let result = geminiMode ? model.gemini : model.usage
+    HStack {
+      Label(
+        geminiMode ? "Gemini · Antigravity" : "Codex",
+        systemImage: geminiMode ? "sparkle" : "terminal"
+      )
+      .fontWeight(.semibold)
+      Spacer()
+      if busy { ProgressView().controlSize(.small) }
+      ConnectionPicker(tool: tool).disabled(busy)
+      Button("Check usage") {
+        if geminiMode { model.checkGemini() } else { model.checkCodex() }
+      }
+      .accessibilityLabel(geminiMode ? "Check Antigravity usage" : "Check Codex usage")
+      .accessibilityIdentifier(geminiMode ? "check-antigravity-usage" : "check-codex-usage")
+      .disabled(busy)
+    }
+    if unavailable {
+      HStack {
+        Text(error ?? "\(name) is unavailable.").font(.callout).foregroundStyle(.secondary)
+        Spacer()
+        Button("\(name) Setup…") { showingAISetup = true }
+      }
+    } else {
+      Text(
+        geminiMode
+          ? "Checks limits in Antigravity (agy) only. May contact Google."
+          : "Checks your signed-in Codex limits on request. May contact OpenAI."
+      )
+      .font(.callout).foregroundStyle(.secondary)
+    }
+    if !unavailable, let error {
+      Text(error).foregroundStyle(.secondary).textSelection(.enabled)
+    }
+    if let result { windows(result, antigravity: geminiMode) }
+  }
+
+  @ViewBuilder private func limitRow(
+    _ item: CodexWindow, countdown: Bool, usage: CodexUsage, now: Date
+  ) -> some View {
+    let expired = (item.resetsAt ?? .distantFuture) <= now
+    HStack {
+      Text(item.label).fontWeight(.medium)
+      Spacer()
+      if expired {
+        Text("Expired").foregroundStyle(.secondary)
+      } else if !usage.isCurrent(at: now) {
+        Text("Last read · \(item.usedPercent, specifier: "%.1f")% used")
+          .monospacedDigit().foregroundStyle(.secondary)
+      } else {
+        Text("\(item.usedPercent, specifier: "%.1f")% used").monospacedDigit()
+        if countdown {
+          let full =
+            item.usedPercent == 0
+            && abs((item.resetsAt?.timeIntervalSince(usage.observedAt) ?? 0) - 18000) < 120
+          if let reset = item.resetsAt {
+            let minutes = Int(ceil(reset.timeIntervalSince(now) / 60))
+            let time = String(format: "%d:%02d", minutes / 60, minutes % 60)
+            Text(full ? "5:00 ready · reset may roll" : "\(time) left")
+              .monospacedDigit().foregroundStyle(.secondary)
+              .help("Reported reset \(reset.formatted(date: .abbreviated, time: .standard))")
+          } else {
+            Text(full ? "Full · reset may roll" : "Reset time unavailable").foregroundStyle(
+              .secondary)
+          }
+        } else if let reset = item.resetsAt {
+          Text("Resets \(reset.formatted(date: .abbreviated, time: .shortened))").foregroundStyle(
+            .secondary)
+        }
+      }
+    }
+    if !expired && usage.isCurrent(at: now) { ProgressView(value: item.usedPercent, total: 100) }
+  }
+
+  @ViewBuilder private func windows(_ usage: CodexUsage, antigravity: Bool = false) -> some View {
+    // Invalidate cached limits even when history refresh is paused.
+    // No provider requests are made by this view's timer.
+    TimelineView(.periodic(from: usage.observedAt, by: 60)) { _ in
+      let now = Date.now
+      let stale = !usage.isCurrent(at: now)
+      VStack(alignment: .leading, spacing: 12) {
+        ForEach(Array(usage.windows.enumerated()), id: \.offset) { _, item in
+          let shortWindow = antigravity && item.windowMinutes == 300
+          limitRow(item, countdown: shortWindow, usage: usage, now: now)
+        }
+        if usage.windows.isEmpty { Text("No usage limits reported.") }
+        if !stale, let n = usage.resetCredits { Text("Early refills available · \(n)") }
+        HStack(spacing: 4) {
+          if stale { Image(systemName: "clock.badge.exclamationmark").foregroundStyle(.orange) }
+          Text(
+            "\(stale ? "Stale · " : "")Last read \(usage.observedAt.formatted(date: .abbreviated, time: .standard))"
+          )
+          .foregroundStyle(stale ? Color.primary : Color.secondary)
+        }.font(.callout)
+      }
+    }
+  }
+}
+
+extension View {
+  fileprivate func panelStyle() -> some View {
+    padding(18)
+      .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
+      .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.primary.opacity(0.08)))
+  }
+}
+
+private final class Cursor: ObservableObject {
+  @Published var index: Int?
+}
+
+private struct AISetupGuide: View {
+  @Environment(\.dismiss) private var dismiss
+
+  private var instructions: AttributedString {
+    guard let file = Bundle.main.url(forResource: "AI_SETUP", withExtension: "md"),
+      let markdown = try? String(contentsOf: file, encoding: .utf8),
+      let text = try? AttributedString(
+        markdown: markdown, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
+    else { return AttributedString("The AI setup guide is missing from this copy of Ops Local.") }
+    return text
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      Text("Connect AI tools").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+      ScrollView {
+        Text(instructions).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+      }
+      HStack {
+        Spacer()
+        Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+      }
+    }
+    .padding(22)
+    .frame(width: 500, height: 370)
+  }
+}
+
+private struct TrendView: View {
+  let metric: Widget
+  let hours: Int
+  let data: [Reading]
+  let minimum: Double
+  let maximum: Double
+  let mean: Double
+  let end: Double
+  @StateObject private var cursor = Cursor()
+  private var tint: Color { Color(nsColor: metric.color) }
+  private var readingCount: String { data.count == 1 ? "1 reading" : "\(data.count) readings" }
+
+  // A full week can hold 10,080 samples. Build the series only when the
+  // window receives new data or the selected metric changes.
+  init(metric: Widget, hours: Int, rows: [Fields]) {
+    self.metric = metric
+    self.hours = hours
+    data = rows.compactMap { row in
+      guard let ts = number(row, "at"), let value = number(row, metric.route) else { return nil }
+      return Reading(time: ts, value: value)
+    }
+    minimum = data.lazy.map(\.value).min() ?? 0
+    maximum = data.lazy.map(\.value).max() ?? 0
+    mean = data.lazy.map(\.value).reduce(0, +) / Double(max(1, data.count))
+    end = max(Date.now.timeIntervalSince1970, data.last?.time ?? 0)
+  }
+
+  private func nearest(_ time: Double) -> Int {
+    var lower = 0
+    var upper = data.count - 1
+    while lower < upper {
+      let middle = (lower + upper) / 2
+      if data[middle].time < time { lower = middle + 1 } else { upper = middle }
+    }
+    if lower > 0 && time - data[lower - 1].time < data[lower].time - time { return lower - 1 }
+    return lower
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      HStack {
+        Text(metric.historyTitle).font(.headline)
+        Spacer()
+        if !data.isEmpty {
+          Text(
+            "Low \(metric.display(minimum))   ·   Mean \(metric.display(mean))   ·   Peak \(metric.display(maximum))"
+          )
+          .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+        }
+      }
+      if data.isEmpty {
+        VStack(spacing: 8) {
+          Image(systemName: metric.symbol).font(.title2).foregroundStyle(tint)
+          Text("No readings yet").font(.headline)
+          Text(
+            "This chart fills as your Mac reports this measurement. Some sensors aren’t available on every Mac."
+          )
+          .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 350)
+        }.frame(maxWidth: .infinity, minHeight: 176)
+      } else {
+        graph(data)
+      }
+    }.panelStyle()
+  }
+
+  private func graph(_ data: [Reading]) -> some View {
+    let start = end - Double(hours) * 3600
+    let percentage = metric == .cpu || metric == .gpu || metric == .battery
+    let margin = max((maximum - minimum) * 0.12, metric == .fans ? 100 : 0.1)
+    let low = percentage || metric == .network ? 0 : max(0, minimum - margin)
+    let high = percentage ? 100 : maximum + margin
+    let selected: Reading? = cursor.index.flatMap { data.indices.contains($0) ? data[$0] : nil }
+    return VStack(spacing: 5) {
+      HStack(spacing: 10) {
+        Canvas { context, size in
+          for y in [CGFloat.zero, size.height / 2, size.height] {
+            var line = Path()
+            line.move(to: CGPoint(x: 0, y: y))
+            line.addLine(to: CGPoint(x: size.width, y: y))
+            context.stroke(
+              line, with: .color(.secondary.opacity(0.22)),
+              style: StrokeStyle(lineWidth: 1, dash: [3, 4]))
+          }
+          var line = Path()
+          var previous: Double?
+          for p in data {
+            let x = (p.time - start) / (end - start) * size.width
+            let y = (1 - (p.value - low) / (high - low)) * size.height
+            let pt = CGPoint(x: x, y: y)
+            if let last = previous, p.time - last < 100 {
+              line.addLine(to: pt)
+            } else {
+              line.move(to: pt)
+              context.fill(
+                Path(ellipseIn: CGRect(x: x - 2, y: y - 2, width: 4, height: 4)), with: .color(tint)
+              )
+            }
+            previous = p.time
+          }
+          context.stroke(
+            line, with: .color(tint), style: StrokeStyle(lineWidth: 1.7, lineJoin: .round))
+          if let p = selected {
+            let x = (p.time - start) / (end - start) * size.width
+            var rule = Path()
+            rule.move(to: CGPoint(x: x, y: 0))
+            rule.addLine(to: CGPoint(x: x, y: size.height))
+            context.stroke(rule, with: .color(.secondary))
+          }
+        }
+        .overlay(
+          GeometryReader { proxy in
+            Color.clear.contentShape(Rectangle()).onContinuousHover { state in
+              switch state {
+              case .active(let loc):
+                let i = nearest(start + loc.x / max(1, proxy.size.width) * (end - start))
+                if i != cursor.index { cursor.index = i }
+              case .ended: cursor.index = nil
+              }
+            }
+          }
+        )
+        .focusable()
+        .onKeyPress(.leftArrow) {
+          cursor.index = max(0, min(data.count - 1, (cursor.index ?? data.count) - 1))
+          return .handled
+        }
+        .onKeyPress(.rightArrow) {
+          cursor.index = min(data.count - 1, (cursor.index ?? -1) + 1)
+          return .handled
+        }
+        .onKeyPress(.escape) {
+          cursor.index = nil
+          return .handled
+        }
+        .accessibilityLabel("History of \(metric.historyTitle), \(readingCount).")
+        .accessibilityValue(
+          selected.map { metric.display($0.value) } ?? metric.display(data.last?.value))
+        VStack(alignment: .trailing) {
+          Text(metric.display(high))
+          Spacer()
+          Text(metric.display(low))
+        }.font(.caption).monospacedDigit().foregroundStyle(.secondary)
+      }.frame(height: 150)
+      HStack {
+        Text(
+          Date(timeIntervalSince1970: start).formatted(
+            date: hours >= 24 ? .abbreviated : .omitted, time: .shortened))
+        Spacer()
+        if let p = selected {
+          Text(
+            "\(Date(timeIntervalSince1970:p.time).formatted(date:.abbreviated,time:.shortened)) · \(metric.display(p.value))"
+          )
+          .fontWeight(.semibold).foregroundStyle(tint)
+        } else {
+          Text("\(readingCount) · Gaps indicate missing samples")
+        }
+        Spacer()
+        Text("Now")
+      }.font(.caption).monospacedDigit().foregroundStyle(.secondary)
+    }
+  }
+}

@@ -1,0 +1,22 @@
+name: Check Ops Local
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Check the preview verifier
+        run: python3 -B Tests/PreviewVerifierChecks.py
+      - name: Audit the exact source archive
+        run: scripts/source.sh
+      - name: Test the extracted app, installer and upgrade
+        run: scripts/verify-clean.sh --source-zip

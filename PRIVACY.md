@@ -1,0 +1,71 @@
+# Privacy in Ops Local
+
+Hardware monitoring works offline. Ops Local has no analytics service or
+developer account. It does not upload hardware history. The optional AI
+features below can contact external providers through software you install.
+
+## Data on this Mac
+
+While running, the app reads system counters about CPU, memory, storage,
+network traffic volume, graphics, battery, temperatures and fans. It uses
+process names and IDs in memory to show active processes. The history
+database contains timestamps and numeric readings only. It excludes process
+names, command lines, file contents, network destinations and message text.
+
+The app stores its files under `~/Library/Application Support/Ops Local/`.
+
+- `history.sqlite3` holds up to one numeric sample per minute. Starting in version
+  0.2.0, readings remain until you explicitly clear history. Chart ranges
+  limit what you see without deleting older samples.
+- `widgets.json` saves menu bar selections.
+- `tools.json` contains absolute file paths for CLI tools you explicitly
+  choose. This can include your Mac username. **Use automatic** removes
+  the relevant selection. If settings are unreadable, **Reset CLI choices**
+  replaces all selections with automatic discovery. CLI authentication
+  is managed separately by the tools and never stored here.
+- `claude-limits.json` holds the latest optional Claude Code quota snapshot.
+
+These files use local user permissions without separate app-level encryption.
+System backups may retain copies. macOS also manages preferences such as
+window placement and the optional login item.
+
+## Optional AI features
+
+- **Check usage** starts the selected or detected Codex or Antigravity CLI.
+  The CLI may contact OpenAI or Google using your existing sign-in. Ops Local
+  requests usage limits and keeps the result in memory. It does not send a
+  chat prompt or consume reset credits during this check.
+- **Claude Code status line** requires [manual setup](CLAUDE_CODE.md).
+  Claude Code provides its status JSON on standard input. The helper saves
+  only usage percentages, reset times and observation time. It makes no
+  network request. A saved reading can outlast a change of account.
+- **Ask AI** sends the previewed text only when you click Send. You can
+  choose to include a CPU and RAM reading. The app passes the message on
+  standard input to Codex or Claude Code in an empty temporary folder. It
+  requests restricted, nonpersistent sessions and keeps no chat archive.
+  The CLI can add context and contact its provider. Charges may apply.
+- **Local model** sends the preview to a server you choose on 127.0.0.1.
+  Ops Local sends one text message and its model ID. The server’s own logging,
+  retention and forwarding settings apply. The app keeps the port, model and
+  exchange in memory for the Ask window.
+- **Copy for another AI** places the message on the system clipboard.
+  Clipboard managers and synced devices may retain it. The app does not
+  automatically send a copied message.
+
+For a manually chosen Node script, trust both the selected CLI and
+the native Node executable alongside it. Ops Local checks the launcher
+header, ownership and permissions before using a sibling runtime. These
+checks do not authenticate the vendor. Ops Local keeps the original script
+path as a command argument, and the prompt stays on standard input.
+
+Use trusted command-line tools. They run as your macOS user and manage their
+own authentication, network access, policies and logs. Provider and
+organization retention rules can apply even when Ops Local saves no chat.
+
+## Clearing data
+
+Use **Clear history** in the dashboard to delete hardware samples. Collection
+continues while the app runs. To remove the app's local files, disconnect the
+Claude Code status line if configured, disable the login item if enabled, quit
+Ops Local and delete the folder above. This does not remove provider records,
+clipboard contents or backups.
