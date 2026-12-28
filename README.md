@@ -2,14 +2,11 @@
 
 Watch CPU, memory, storage, graphics, network and battery from your Mac’s menu bar. Choose the meters you want and inspect their history locally. Hardware monitoring works offline without a login.
 
-**[Download Ops Local for Mac](https://github.com/agkingg16/ops-local/releases/download/v0.6.0/Ops-Local-0.6.0-arm64.zip)** · Apple silicon · macOS 14 or newer · [MIT](LICENSE)
-
-**0.7.0 preview** · The published download above is 0.6.0. Build this source
-to try period comparisons, hardware reports and battery estimates.
+**[Download Ops Local for Mac](https://github.com/agkingg16/ops-local/releases/download/v0.7.0/Ops-Local-0.7.0-arm64.zip)** · Apple silicon · macOS 14 or newer · [MIT](LICENSE)
 
 ## Install the Mac app
 
-1. Download **Ops-Local-0.6.0-arm64.zip** above, or find it in [Releases](https://github.com/agkingg16/ops-local/releases).
+1. Download **Ops-Local-0.7.0-arm64.zip** above, or find it in [Releases](https://github.com/agkingg16/ops-local/releases).
 2. Unzip it. Quit any earlier copy and move **Ops Local.app** into **Applications** before opening it. For a user-only installation, use `~/Applications`.
 3. Open the app and choose your meters in **Quick Start**. Click a meter in the menu bar to return to the dashboard. There is no permanent Dock icon.
 
@@ -88,8 +85,8 @@ to resume following the latest readings.
 The chart compares the selected metric with the immediately preceding
 period of the same length. For example, a 24-hour chart compares its mean
 with the prior 24 hours. Each period needs at least two readings for that
-metric. Gaps are excluded. Check both reading counts, especially if the Mac
-was asleep. The comparison never skips back to an older populated period.
+metric. Gaps are excluded. Compare the reading counts with the available minute slots,
+especially if the Mac was asleep. The comparison never skips back to an older populated period.
 
 Choose **History options (…) → Hardware report** to see a snapshot of the
 current chart period. The selected menu meters are checked by default.

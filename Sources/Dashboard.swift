@@ -273,7 +273,7 @@ enum Dashboard {
       precondition(missing.comparison.contains("No CPU readings") && missing.comparisonDetail.isEmpty)
       sample.chart.previous["cpu"] = History.Baseline(mean: 9, count: 1)
       let sparse = TrendView(metric: .cpu, chart: sample.chart)
-      precondition(sparse.comparison.contains("at least two") && sparse.comparisonDetail.contains("1 reading."))
+      precondition(sparse.comparison.contains("at least two") && sparse.comparisonDetail.contains("1 reading across"))
       sample.chart.previous["cpu"] = History.Baseline(mean: 19, count: 42)
       sample.chart.previous["ram"] = History.Baseline(mean: 15, count: 35)
       sample.chart.previous["download"] = History.Baseline(mean: 1.9, count: 40)
@@ -287,6 +287,14 @@ enum Dashboard {
       let trend = TrendView(metric: .cpu, chart: sample.chart)
       precondition(trend.comparison.contains("percentage points") && trend.comparison.contains("previous 30 days"))
       precondition(trend.comparisonDetail.contains("45 readings") && trend.comparisonDetail.contains("42 readings"))
+      var timed = History.Chart(hours: 1, through: 1_800_003_599)
+      timed.windowEnd = timed.through
+      timed.previous["cpu"] = History.Baseline(mean: 10, count: 2)
+      timed.append(["cpu": 20], at: 1_800_000_000)
+      timed.append(["cpu": 30], at: 1_800_000_060)
+      let bounded = TrendView(metric: .cpu, chart: timed)
+      precondition(bounded.start == 1_800_000_000 && bounded.end == 1_800_003_599)
+      precondition(bounded.comparisonDetail.components(separatedBy: "2 readings across 60 minute slots").count == 3)
       print("Verified metric comparison units, unavailable baselines, minimum samples and coverage labels.")
       let point = Reading(bucket: 100, time: 180_060, value: 25, count: 3)
       let label = trend.describe(point)
@@ -969,6 +977,7 @@ private struct TrendView: View {
   let minimum: Double
   let maximum: Double
   let mean: Double
+  let start: Double
   let end: Double
   let historical: Bool
   @StateObject private var cursor = Cursor()
@@ -993,7 +1002,9 @@ private struct TrendView: View {
     mean = series.mean
     readingCount = series.count == 1 ? "1 reading" : "\(series.count.formatted()) readings"
     historical = chart.through != nil
-    end = (chart.through ?? chart.windowEnd).map(Double.init) ?? max(Date.now.timeIntervalSince1970, data.last?.time ?? 0)
+    let upper = (chart.through ?? chart.windowEnd).map(Double.init) ?? max(Date.now.timeIntervalSince1970, data.last?.time ?? 0)
+    end = upper
+    start = chart.windowStart.map(Double.init) ?? upper - Double(chart.hours * 3600)
   }
 
   private var periodName: String {
@@ -1036,7 +1047,13 @@ private struct TrendView: View {
     let dates = first.formatted(date: .abbreviated, time: .shortened) + " – "
       + last.formatted(date: .abbreviated, time: .shortened)
     let count = prior.count == 1 ? "1 reading" : "\(prior.count.formatted()) readings"
-    return "Selected period · \(readingCount). \(dates) · \(count). Gaps excluded."
+    // A partial first or last minute can hold a reading. Use the exact SQL
+    // interval, rather than assuming a fixed number of rows per hour.
+    let selectedMinutes = Int(end) / 60 - Int(start) / 60 + 1
+    let priorMinutes = previousEnd / 60 - (previousEnd - hours * 3600 + 1) / 60 + 1
+    let selected = "Selected · \(readingCount) across \(selectedMinutes.formatted()) minute slots"
+    let previous = "\(dates) · \(count) across \(priorMinutes.formatted()) minute slots"
+    return "\(selected). \(previous). Gaps excluded."
   }
 
   // Use one description for hover, keyboard inspection and VoiceOver.
@@ -1101,7 +1118,6 @@ private struct TrendView: View {
   }
 
   private func graph(_ data: [Reading]) -> some View {
-    let start = end - Double(hours) * 3600
     let percentage = metric == .cpu || metric == .gpu || metric == .battery
     let margin = max((maximum - minimum) * 0.12, metric == .fans ? 100 : 0.1)
     let low = percentage || metric == .network ? 0 : max(0, minimum - margin)

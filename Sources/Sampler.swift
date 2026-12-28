@@ -224,7 +224,7 @@ struct BatteryReading {
     let chargingFlag = flag(kIOPSIsChargingKey)
     // A transition can briefly report an inconsistent pair. Show neither a
     // contradictory charging label nor the old time-to-full estimate.
-    charging = source == .battery && chargingFlag == true ? nil : chargingFlag
+    charging = source == nil || (source == .battery && chargingFlag == true) ? nil : chargingFlag
     let duration: Int?
     switch (source, charging) {
     case (.battery, false):

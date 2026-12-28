@@ -116,6 +116,8 @@ if arguments.contains("--claude-statusline") {
     power[kIOPSIsChargingKey] = true
     power[kIOPSPowerSourceStateKey] = kIOPSOffLineValue
     precondition(details(power)["Power source"] == "—" && BatteryReading(power)?.minutes == nil)
+    precondition(details(power)["Charging"] == "—")
+    precondition(!timeMenu(power).spoken.contains("Charging"))
     power[kIOPSCurrentCapacityKey] = 81
     precondition(BatteryReading(power)?.percent == nil)
     power[kIOPSIsPresentKey] = false
