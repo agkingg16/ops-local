@@ -51,7 +51,7 @@ window placement and the optional login item.
 
 ## Home and local activity readers
 
-The following controls describe the 0.10.3 local preview. Closing a window
+The following controls describe Ops Local 0.10.3. Closing a window
 leaves enabled readers running. Quit each profile separately to stop its
 readers. A named profile has its own files under `Profiles/<name>/` inside
 the support folder. Profiles share the current macOS user’s permissions,

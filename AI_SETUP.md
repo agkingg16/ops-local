@@ -1,8 +1,7 @@
-# Connecting AI tools in the 0.10.3 local preview
+# Connecting AI tools in Ops Local 0.10.3
 
 Hardware monitoring, Home search and local session indexing require no AI
-sign-in. Choose the source that answers your question. Some of these controls
-are specific to the preview and may be absent from the 0.8.0 download.
+sign-in. Choose the source that answers your question.
 
 ## Check a usage limit once
 

@@ -37,13 +37,12 @@ profile and the default profile keeps its own snapshot. Copy a new setting if
 you move the app or want Claude Code to send its status to a different profile.
 
 Start a new Claude Code session. After your next ordinary response, the status
-line should show any available quota percentages. In the 0.10.3 local preview,
+line should show any available quota percentages. In Ops Local 0.10.3,
 right-click a meter, open **Automatic checks…** and enable **Claude** in the
 same profile. This reads the snapshot immediately and at your chosen interval.
-Open **AI usage** to inspect a reported window. The 0.8.0 download uses the
-dashboard’s existing status-line display. A plain “Claude Code” line means the input did not
+Open **AI usage** to inspect a reported window. A plain “Claude Code” line means the input did not
 include a usable window. Some accounts do not expose these fields. Expired
-limits cannot show a current balance. Preview readings also become stale
+limits cannot show a current balance. Readings also become stale
 after 15 minutes without a new status-line observation. If you switch accounts, the last reading can remain until
 your new account provides usage or the old window expires.
 

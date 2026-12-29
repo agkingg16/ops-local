@@ -10,7 +10,7 @@ Choose a signed app from [Releases](https://github.com/agkingg16/ops-local/relea
 
 Connect only trusted tools and servers. Review [Privacy](PRIVACY.md) before using optional integrations.
 
-## Optional sources in the 0.10.3 local preview
+## Optional sources in Ops Local 0.10.3
 
 - Review the selected CLI, its resolved location and any adjacent runtime
   before enabling automatic limit checks. A saved path does not authenticate

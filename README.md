@@ -2,18 +2,17 @@
 
 Watch CPU, memory, storage, graphics, network and battery from your Mac’s menu bar. Choose the meters you want and inspect their history locally. Hardware monitoring works offline without a login.
 
-**[Download Ops Local for Mac](https://github.com/agkingg16/ops-local/releases/download/v0.8.0/Ops-Local-0.8.0-arm64.zip)** · Apple silicon · macOS 14 or newer · [MIT](LICENSE)
+**[Download Ops Local for Mac](https://github.com/agkingg16/ops-local/releases/download/v0.10.3/Ops-Local-0.10.3-arm64.zip)** · Apple silicon · macOS 14 or newer · [MIT](LICENSE)
 
-**0.10.3 local preview** · The download above is 0.8.0. [Build this checkout](#build-on-your-mac)
-to try Home, customizable quota gauges, opt-in background checks, app
-activity, workflow results and Timeline. This preview adds
+**New in 0.10.3** · Customize Home, check AI limits from the floating pill,
+and explore Git, app activity and workflow results in Timeline. Try
 [Gemini CLI sessions](#read-gemini-cli-sessions),
 [hardware history transfer](#transfer-hardware-history) and
 [report comparisons](#save-automatic-reports).
 
 ## Install the Mac app
 
-1. Download **Ops-Local-0.8.0-arm64.zip** above, or find it in [Releases](https://github.com/agkingg16/ops-local/releases).
+1. Download **Ops-Local-0.10.3-arm64.zip** above, or find it in [Releases](https://github.com/agkingg16/ops-local/releases).
 2. Unzip it. Quit any earlier copy and move **Ops Local.app** into **Applications** before opening it. For a user-only installation, use `~/Applications`.
 3. Open the app and choose your meters in **Quick Start**. Click a meter in the menu bar to return to the dashboard. There is no permanent Dock icon.
 
@@ -51,11 +50,9 @@ to optional AI tools separately before connecting them in Ops Local.
 To keep a ZIP for the Mac where you built it, run `./scripts/package.sh` and
 open `dist`. The source tests are available separately as `./scripts/test.sh`.
 
-## What to try in the 0.10.3 local preview
+## What to try in Ops Local 0.10.3
 
-The following sections describe this checkout. Some controls will be missing
-if you installed the [0.8.0 download](#install-the-mac-app). Build the preview
-on your Mac to try them. All the optional readers below run inside Ops Local.
+All the optional readers below run inside Ops Local.
 Closing the dashboard leaves them running. Quitting that profile stops its
 checks. The Claude Code status line is a separate command that Claude Code
 can still invoke.
